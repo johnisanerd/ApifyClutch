@@ -12,6 +12,8 @@ apify-client==3.2.0
     # via apify
 apify-free-tier @ https://github.com/johnisanerd/Apify-Free-Tier-Limiter/archive/refs/tags/v0.1.8.tar.gz
     # via apifyclutch
+apify-run-state @ https://github.com/johnisanerd/apify-run-state/archive/refs/tags/v0.1.0.tar.gz
+    # via apifyclutch
 async-timeout==5.0.1
     # via crawlee
 brotli==1.2.0
@@ -43,7 +45,11 @@ cryptography==50.0.0
 curl-cffi==0.16.2
     # via apifyclutch
 dnspython==2.8.0
-    # via email-validator
+    # via
+    #   email-enrich
+    #   email-validator
+email-enrich @ git+https://github.com/johnisanerd/Apify-Email-Enrich-Module.git@f04985803355ce54d813824c7ef2e9be89ed78b9
+    # via apifyclutch
 email-validator==2.3.0
     # via pydantic
 filelock==3.32.4
@@ -53,7 +59,9 @@ h11==0.16.0
 httpcore==1.0.9
     # via httpx
 httpx==0.28.1
-    # via apify-free-tier
+    # via
+    #   apify-free-tier
+    #   email-enrich
 idna==3.19
     # via
     #   anyio

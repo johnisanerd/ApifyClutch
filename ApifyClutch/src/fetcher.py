@@ -35,6 +35,11 @@ from dataclasses import dataclass, field
 TIMEOUT_SECONDS = 40
 MAX_ATTEMPTS = 3
 IMPERSONATE = "chrome"
+# With a run clock (see `fetch`): no attempt starts with less than this many
+# seconds left, so an attempt always has a real chance to answer.
+ATTEMPT_MIN_SECONDS = 2.0
+# Safety net on top of the client's own timeout, in case the client overruns it.
+ATTEMPT_GRACE_SECONDS = 1.0
 
 # Header set kept consistent with the impersonated TLS fingerprint. Adding
 # unusual headers on top of an impersonation profile is a known way to make the
@@ -59,6 +64,9 @@ ERR_CONNECT = "could not connect to the site"
 ERR_BLOCKED = "the site declined to serve this page (anti-bot challenge)"
 ERR_BAD_URL = "the URL could not be requested"
 ERR_UNEXPECTED = "an unexpected error occurred while fetching the page"
+# The run's time ran out before the page was read. Never pushed as an error
+# row: the caller stops the run and the page is read again after a resurrect.
+ERR_OUT_OF_TIME = "the time available for this page ran out"
 
 
 class FetchError(RuntimeError):
@@ -124,6 +132,9 @@ class FetchResult:
     ok: bool
     tier: str          # "direct" | "datacenter" | "residential"
     error: str | None = None
+    # True when the fetch was given up because the caller's clock ran out, not
+    # because the site refused. The page was not read and may be tried again.
+    cut: bool = False
 
 
 @dataclass
@@ -171,9 +182,18 @@ class ClutchFetcher:
         return tiers
 
     async def fetch(
-        self, url: str, expect: str | None = None, start_tier: str | None = None
+        self, url: str, expect: str | None = None, start_tier: str | None = None,
+        clock=None,
     ) -> FetchResult:
         """Fetch one URL. Returns a FetchResult; never raises for HTTP problems.
+
+        `clock`, when given, is the time this fetch may use (a `RunClock` of
+        the shared run-state package: the run's time limit in a batch run, the
+        request's budget in server mode). Every attempt's timeout is cut to the
+        time left, no attempt or back-off starts once less than
+        ATTEMPT_MIN_SECONDS remain, and a fetch given up this way comes back
+        with `cut=True` instead of an error text. Without a clock nothing
+        changes.
 
         `expect`, when given, is a substring that a genuine full response must
         contain. Some datacenter IPs get a soft challenge from Clutch: a 200
@@ -188,6 +208,12 @@ class ClutchFetcher:
         """
         from curl_cffi.requests import AsyncSession
 
+        def out_of_time() -> bool:
+            return clock is not None and clock.out_of_time(ATTEMPT_MIN_SECONDS)
+
+        def cut_result(tier: str) -> FetchResult:
+            return FetchResult(url, 0, "", False, tier, ERR_OUT_OF_TIME, cut=True)
+
         last: FetchResult | None = None
         for tier, proxy in self._tiers(start_tier):
             proxies = {"http": proxy, "https": proxy} if proxy else None
@@ -201,23 +227,26 @@ class ClutchFetcher:
             imp = None if is_unblocker else self.impersonate
             verify = not is_unblocker
             for attempt in range(1, self.max_attempts + 1):
+                if out_of_time():
+                    return cut_result(tier)
                 # Micro-jitter so bursts never land in lockstep.
                 await asyncio.sleep(random.uniform(0.02, 0.08))
+                timeout = self.timeout if clock is None else clock.capped(self.timeout)
                 try:
                     async with AsyncSession() as session:
-                        resp = await session.get(
+                        resp = await asyncio.wait_for(session.get(
                             url,
                             headers=DEFAULT_HEADERS,
                             impersonate=imp,
                             proxies=proxies,
                             verify=verify,
-                            timeout=self.timeout,
+                            timeout=timeout,
                             # Clutch 301-redirects some paginated paths to their
                             # canonical form, so redirects are followed. A 3xx
                             # here is canonicalization, never a block.
                             allow_redirects=True,
                             max_redirects=5,
-                        )
+                        ), timeout=timeout + ATTEMPT_GRACE_SECONDS)
                     body = resp.text or ""
                     if not looks_like_challenge(resp.status_code, body, resp.headers):
                         if resp.status_code >= 400:
@@ -242,7 +271,12 @@ class ClutchFetcher:
                     # the proxy URL with credentials). Helps diagnose tier issues.
                     self._on_error(tier, type(exc).__name__)
                     last = FetchResult(url, 0, "", False, tier, describe_error(exc))
+                if out_of_time():
+                    # No back-off and no further attempt: the time is up.
+                    return cut_result(tier)
                 await asyncio.sleep(0.4 * attempt)
+            if out_of_time():
+                return cut_result(tier)
         return last or FetchResult(url, 0, "", False, "direct", ERR_UNEXPECTED)
 
 

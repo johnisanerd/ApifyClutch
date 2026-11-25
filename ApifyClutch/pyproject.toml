@@ -6,6 +6,7 @@ requires-python = ">=3.13"
 dependencies = [
     "apify>=4.0,<5",
     "apify-free-tier",
+    "apify-run-state",
     "curl-cffi>=0.7,<1",
     "email-enrich",
     "python-dotenv>=1.0,<2",
@@ -14,9 +15,10 @@ dependencies = [
 [tool.uv]
 package = false
 
-# apify-free-tier is a public tarball (no git in the image). email-enrich is a
-# private git tag. The Dockerfile builder stage injects GH_EMAIL_ENRICH_TOKEN
+# apify-free-tier and apify-run-state are public tarballs (no git in the image).
+# email-enrich is a private git tag. The Dockerfile builder stage injects GH_EMAIL_ENRICH_TOKEN
 # via git insteadOf so the token never lands in this file or uv.lock.
 [tool.uv.sources]
 apify-free-tier = { url = "https://github.com/johnisanerd/Apify-Free-Tier-Limiter/archive/refs/tags/v0.1.8.tar.gz" }
+apify-run-state = { url = "https://github.com/johnisanerd/apify-run-state/archive/refs/tags/v0.1.0.tar.gz" }
 email-enrich = { git = "https://github.com/johnisanerd/Apify-Email-Enrich-Module.git", tag = "v0.1.2" }

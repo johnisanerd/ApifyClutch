@@ -7,6 +7,7 @@ attempts (miss fees included).
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 _BUSINESS_EVENTS = (
@@ -15,22 +16,46 @@ _BUSINESS_EVENTS = (
     "business-email-candidate",
 )
 
+# One lookup reads up to five pages of the company's website (8 s each) and
+# then waits for one verification, which gives up on its own after 300 s. This
+# is the longest a lookup may take even when the run has no time limit.
+ENRICH_MAX_SECONDS = 420.0
+
+
+class EnrichCut(Exception):
+    """The run's time ran out while a lookup was in flight. Nothing was
+    charged for it; the row is not stored and is handled again after a
+    resurrect."""
+
+
+def enrich_requested(actor_input: dict[str, Any]) -> bool:
+    """Whether the run asked for the add-on (default off)."""
+    return bool(actor_input.get("enrichBusinessEmail", False))
+
 
 async def maybe_enrich_business_rows(
     rows: list[dict[str, Any]],
     *,
     actor_input: dict[str, Any],
     actor: Any,
+    time_left: float | None = None,
+    fetcher: Any = None,
+    verifier: Any = None,
 ) -> list[dict[str, Any]]:
     """
     Enrich Clutch listing/profile rows with Module B fields when opted in.
 
     Returns ``rows`` unchanged when disabled, when the library is missing, or
     when enrichment fails (failures are logged; host delivery continues).
+
+    ``time_left`` is the time the run still has for this lookup (None means no
+    limit). A lookup still in flight when it runs out is abandoned and
+    ``EnrichCut`` is raised. ``fetcher`` and ``verifier`` replace the
+    production website fetcher and verifier in offline tests.
     """
     if not rows:
         return rows
-    if not bool(actor_input.get("enrichBusinessEmail", False)):
+    if not enrich_requested(actor_input):
         return rows
 
     try:
@@ -87,7 +112,7 @@ async def maybe_enrich_business_rows(
             charge = DryRunCharger(per_event_prices=prices)
             pricing_info = pricing_info_from_prices(prices)
 
-        return await enrich_business_rows(
+        lookup = enrich_business_rows(
             rows,
             enabled=True,
             to_business_input=adapter.to_business_input,
@@ -95,12 +120,34 @@ async def maybe_enrich_business_rows(
             is_enrichable=adapter.is_enrichable_row,
             charge=charge,
             pricing_info=pricing_info,
-            fetcher=HttpFetcher(),
-            verifier=BounceVerifyVerifier(runner=ApifyActorRunner()),
+            fetcher=fetcher if fetcher is not None else HttpFetcher(),
+            verifier=(verifier if verifier is not None
+                      else BounceVerifyVerifier(runner=ApifyActorRunner())),
             max_business_emails=max_business,
             found_by_actor="johnvc/clutch-agency-api",
             price_book=book,
         )
+        # The website pages have their own timeouts, but the verification step
+        # waits on another service, so the whole lookup is bounded here: by the
+        # run's time limit when that is nearer, else by ENRICH_MAX_SECONDS.
+        by_clock = time_left is not None and time_left < ENRICH_MAX_SECONDS
+        limit = max(1.0, time_left) if by_clock else ENRICH_MAX_SECONDS
+        try:
+            return await asyncio.wait_for(lookup, timeout=limit)
+        except asyncio.TimeoutError:
+            if by_clock:
+                raise EnrichCut() from None
+            actor.log.warning(
+                f"business email enrichment gave no answer within {int(limit)} seconds; "
+                "the row is delivered without it."
+            )
+            from business_enrich.contract import ERROR_RESULT
+            return [
+                adapter.merge_back(row, ERROR_RESULT) if adapter.is_enrichable_row(row) else row
+                for row in rows
+            ]
+    except EnrichCut:
+        raise
     except Exception as exc:  # noqa: BLE001 - never fail the host
         actor.log.warning(
             f"business email enrichment skipped after error: {type(exc).__name__}"
