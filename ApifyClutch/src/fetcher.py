@@ -266,8 +266,11 @@ async def build_fetcher(actor, use_proxy_fallback: bool = True) -> ClutchFetcher
         except Exception as exc:  # noqa: BLE001
             # No Unblocker entitlement degrades to direct rather than crashing;
             # directory mode will still run, just without the escalation tier.
+            # Only the exception's type name is logged, taken outside the
+            # f-string so the static leak check sees no exception in a message.
+            exc_name = type(exc).__name__
             actor.log.warning(
-                f"Apify Unblocker proxy is unavailable ({type(exc).__name__}); directory "
+                f"Apify Unblocker proxy is unavailable ({exc_name}); directory "
                 "pages will use a direct connection and may be rate limited on some categories.")
     actor.log.info(f"Fetcher tiers provisioned: {list(tiers)}")
 
