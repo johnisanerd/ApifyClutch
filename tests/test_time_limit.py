@@ -302,4 +302,37 @@ check("fetcher: the cut text is not the 40 s timeout text", F.ERR_OUT_OF_TIME !=
 result, timeouts, slept = asyncio.run(fetch_with(RunClock(None), outcome="ok"))
 check("fetcher: an unlimited clock changes nothing", timeouts == [40] and result.ok, timeouts)
 
+# --------------------------------------------------------------------------- the one-time proxy setup
+class _ProxyActor:
+    """Only what build_fetcher uses: a log and the proxy configuration call."""
+
+    def __init__(self, *, hang: bool = False, url: str | None = "http://proxy.invalid:8000") -> None:
+        self.log = FakeActor().log
+        self.hang = hang
+        self.url = url
+
+    async def create_proxy_configuration(self, **_kwargs):
+        if self.hang:
+            await asyncio.sleep(3600)
+        url = self.url
+
+        class _Cfg:
+            async def new_url(self):
+                return url
+        return _Cfg()
+
+
+built = asyncio.run(F.build_fetcher(_ProxyActor()))
+check("proxy setup: both tiers when the setup answers", list(built.proxy_urls) == ["direct", "unblocker"],
+      list(built.proxy_urls))
+stuck = _ProxyActor(hang=True)
+built = asyncio.run(F.build_fetcher(stuck, setup_timeout=1.0))
+check("proxy setup: a setup that never answers is given up after its time limit",
+      list(built.proxy_urls) == ["direct"], list(built.proxy_urls))
+check("proxy setup: given up with the same warning as a failed setup, type only",
+      any("proxy is unavailable (TimeoutError)" in t for t in stuck.log.texts()), stuck.log.texts())
+check("proxy setup: the default limit is 30 s and the batch run caps it by its clock",
+      F.PROXY_SETUP_SECONDS == 30.0 and "state.clock.capped(PROXY_SETUP_SECONDS)" in
+      (M.__file__ and open(M.__file__).read()))
+
 finish("time-limit")

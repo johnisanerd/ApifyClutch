@@ -570,7 +570,7 @@ async def _main_with(actor: FakeActor, site: Site, guard, enrich, clock, every_s
     async def start_guard():
         return guard
 
-    async def fake_build_fetcher(_actor):
+    async def fake_build_fetcher(_actor, **_kwargs):
         return site
 
     _TimedRunState.fake_clock = clock

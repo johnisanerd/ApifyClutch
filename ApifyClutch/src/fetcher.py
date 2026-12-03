@@ -40,6 +40,10 @@ IMPERSONATE = "chrome"
 ATTEMPT_MIN_SECONDS = 2.0
 # Safety net on top of the client's own timeout, in case the client overruns it.
 ATTEMPT_GRACE_SECONDS = 1.0
+# Longest the one-time proxy setup may take. It is two platform calls that
+# normally answer in well under a second; without a limit a hung call would
+# hold the whole run (or server) before its first page.
+PROXY_SETUP_SECONDS = 30.0
 
 # Header set kept consistent with the impersonated TLS fingerprint. Adding
 # unusual headers on top of an impersonation profile is a known way to make the
@@ -280,8 +284,13 @@ class ClutchFetcher:
         return last or FetchResult(url, 0, "", False, "direct", ERR_UNEXPECTED)
 
 
-async def build_fetcher(actor, use_proxy_fallback: bool = True) -> ClutchFetcher:
+async def build_fetcher(actor, use_proxy_fallback: bool = True,
+                        setup_timeout: float = PROXY_SETUP_SECONDS) -> ClutchFetcher:
     """Construct a fetcher with a direct tier plus Apify's Unblocker.
+
+    `setup_timeout` bounds the proxy setup; a batch run passes the smaller of
+    PROXY_SETUP_SECONDS and the time it has left. A setup that does not answer
+    in time degrades to the direct tier, exactly like one that fails.
 
     Unblocker (`groups=['UNBLOCKER']`) is Apify's first-party anti-bot proxy,
     billed per successful request. It handles the Cloudflare soft-challenge that
@@ -291,12 +300,14 @@ async def build_fetcher(actor, use_proxy_fallback: bool = True) -> ClutchFetcher
     """
     tiers: dict[str, str | None] = {"direct": None}
     if use_proxy_fallback:
-        try:
+        async def unblocker_url() -> str | None:
             cfg = await actor.create_proxy_configuration(groups=["UNBLOCKER"])
-            if cfg:
-                url = await cfg.new_url()
-                if url:
-                    tiers["unblocker"] = url
+            return await cfg.new_url() if cfg else None
+
+        try:
+            url = await asyncio.wait_for(unblocker_url(), timeout=max(1.0, float(setup_timeout)))
+            if url:
+                tiers["unblocker"] = url
         except Exception as exc:  # noqa: BLE001
             # No Unblocker entitlement degrades to direct rather than crashing;
             # directory mode will still run, just without the escalation tier.

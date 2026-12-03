@@ -70,7 +70,7 @@ from .clutch import (
     search_url,
 )
 from .enrich_addon import AddonCharges, EnrichCut, enrich_requested, maybe_enrich_business_rows
-from .fetcher import build_fetcher
+from .fetcher import PROXY_SETUP_SECONDS, build_fetcher
 
 load_dotenv()
 
@@ -934,7 +934,7 @@ async def _run() -> None:
         await state.close()
         return
 
-    fetcher = await build_fetcher(Actor)
+    fetcher = await build_fetcher(Actor, setup_timeout=state.clock.capped(PROXY_SETUP_SECONDS))
     batch = _Batch(state, _guard, fetcher, plan, actor_input)
 
     if mode == "directory":
