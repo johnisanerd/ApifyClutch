@@ -337,6 +337,72 @@ for plus_one, sdk in SDK_RULES:
           and "upstream-vendor" not in actor.everything())
 
 
+# --------------------------------------------------------------------------- the up-front estimate
+# Before it fetches, the run plans no more directory pages (at 90 rows a page)
+# or profiles (with every review asked for) than its whole limit pays for. The
+# estimate uses what a row really costs this customer: the event at the price
+# of their plan plus the row fee, not a fixed figure.
+def planned(actor: FakeActor) -> list[str]:
+    return [t for t in actor.log.texts() if "Run budget covers" in t or "skipped (run budget)" in t]
+
+
+def three_page_site() -> tuple[Site, str]:
+    site = Site()
+    return site, site.add_directory("web-developers", "web", [5, 5, 5])
+
+
+site, url = three_page_site()
+actor = FakeActor({"mode": "directory", "directoryUrls": [url], "maxPagesPerDirectory": 3}, max_total="0.06")
+run_main(actor, site)
+check("estimate, BRONZE, $0.06, 3 pages asked: two pages planned (a row is $0.00031)",
+      planned(actor) == ["Run budget covers about 2 directory page(s); 3 were requested. "
+                         "Raise the budget or split the run."] and len(actor.results()) == 10, planned(actor))
+site, url = three_page_site()
+actor = FakeActor({"mode": "directory", "directoryUrls": [url], "maxPagesPerDirectory": 3}, max_total="0.073",
+                  prices=FREE)
+run_main(actor, site)
+check("estimate, FREE, $0.073, 3 pages asked: one page planned (a row is $0.00041)",
+      planned(actor) == ["Run budget covers about 1 directory page(s); 3 were requested. "
+                         "Raise the budget or split the run."] and len(actor.results()) == 5, planned(actor))
+
+
+def five_profiles() -> tuple[Site, list[str]]:
+    site = Site()
+    slugs = [f"agency-{i}" for i in range(5)]
+    for slug in slugs:
+        site.add_profile(slug, declared=3, first=3)
+    return site, slugs
+
+
+site, slugs = five_profiles()
+actor = FakeActor({"mode": "profiles", "profileUrls": slugs}, max_total="0.07")
+run_main(actor, site)
+check("estimate, BRONZE, $0.07, 5 profiles with up to 100 reviews each: two planned ($0.03351 each)",
+      planned(actor) == ["Processing 2 of 5 profile(s); 3 skipped (run budget). Raise the budget or split the run."]
+      and events(actor) == {PROFILE: 2, REVIEW: 6} and usd(actor) == Decimal("0.00688"), (planned(actor), usd(actor)))
+site, slugs = five_profiles()
+actor = FakeActor({"mode": "profiles", "profileUrls": slugs}, max_total="0.086", prices=FREE)
+run_main(actor, site)
+check("estimate, FREE, $0.086: one planned ($0.04391 each)",
+      planned(actor) == ["Processing 1 of 5 profile(s); 4 skipped (run budget). Raise the budget or split the run."]
+      and events(actor) == {PROFILE: 1, REVIEW: 3}, (planned(actor), events(actor)))
+# A restarted run plans the same profiles as its first start, whatever it has spent.
+site, slugs = five_profiles()
+first = FakeActor({"mode": "profiles", "profileUrls": slugs}, max_total="0.07", kill_at=("push", 6))
+run_main(first, site)
+second = first.restart()
+run_main(second, five_profiles()[0])
+check("estimate, restart: the same two profiles planned, each row once",
+      events(second) == {PROFILE: 2, REVIEW: 6} and len(second.results()) == 8, events(second))
+# When the run reports no price for its events, the old fixed figures are used.
+site, url = three_page_site()
+actor = FakeActor({"mode": "directory", "directoryUrls": [url], "maxPagesPerDirectory": 3}, max_total="0.06",
+                  prices={ROW_FEE: "0.00001"})
+run_main(actor, site)
+check("estimate, no event price reported: falls back to $0.0004 a row (one page planned)",
+      planned(actor) == ["Run budget covers about 1 directory page(s); 3 were requested. "
+                         "Raise the budget or split the run."], planned(actor))
+
 # --------------------------------------------------------------------------- the stand-in itself
 class _Budget:
     """A spending-limit guard with fixed prices and a fixed amount left."""

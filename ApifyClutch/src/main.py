@@ -48,7 +48,9 @@ from decimal import Decimal
 
 from apify import Actor
 from apify_free_tier import FreeTierGuard
-from apify_run_state import ABORTED, BUDGET, ERROR, TIME, RunState, Stopped, wait_or_stop
+from apify_run_state import (
+    ABORTED, BUDGET, ERROR, ROW_FEE_EVENT, TIME, RunState, Stopped, wait_or_stop,
+)
 from dotenv import load_dotenv
 
 from .clutch import (
@@ -70,8 +72,9 @@ from .fetcher import build_fetcher
 
 load_dotenv()
 
-# Budget arithmetic deliberately over-estimates unit cost relative to the
-# charged price so the affordability calculation stays conservative.
+# What one row costs when the run's own price for it cannot be read. The
+# up-front estimate normally uses the customer's live price (see `_row_cost`);
+# these stand in only when the charging manager reports none.
 LISTING_COST = Decimal("0.0004")
 PROFILE_COST = Decimal("0.0028")
 REVIEW_COST = Decimal("0.0004")
@@ -173,9 +176,24 @@ def _formats(actor_input: dict) -> set[str]:
     return picked & {"json", "markdown", "html"} or {"json", "markdown"}
 
 
+def _row_cost(budget, event: str, fallback: Decimal) -> Decimal:
+    """What one row of `event` costs this customer: the event at the price of
+    their plan plus the platform's fee for storing the row. `fallback` is used
+    when the run reports no price for the event."""
+    price = budget.price(event)
+    if price <= 0:
+        return fallback
+    return price + budget.price(ROW_FEE_EVENT)
+
+
 def _budget_units(unit_cost: Decimal) -> int | None:
-    """How many billable units this run can pay for, or None when uncapped."""
-    if not Actor.is_at_home():
+    """How many billable units this run can pay for, or None when uncapped.
+
+    Measured against the run's whole limit, not what is left of it, so a
+    restarted run plans the same pages or profiles as its first start; the
+    check before every row (`_Batch.halt`) is what keeps the run inside the
+    money that is really left."""
+    if not Actor.is_at_home() or unit_cost <= 0:
         return None
     try:
         max_budget = Actor.get_charging_manager().get_max_total_charge_usd()
@@ -499,7 +517,7 @@ class _Batch:
 
         # Cap pagination depth BEFORE fetching: every page is a separate
         # request, so trimming after the fact would pay for rows never sold.
-        affordable = _budget_units(LISTING_COST)
+        affordable = _budget_units(_row_cost(state.budget, LISTING_EVENT, LISTING_COST))
         page_budget = max_pages * len(directory_urls)
         if affordable is not None:
             affordable_pages = max(1, affordable // LISTINGS_PER_PAGE)
@@ -708,8 +726,10 @@ class _Batch:
         plan, state = self.plan, self.state
         include_reviews, max_reviews = plan["include_reviews"], plan["max_reviews"]
 
-        per_profile_cost = PROFILE_COST + (REVIEW_COST * max_reviews if include_reviews
-                                           else Decimal("0"))
+        budget = state.budget
+        per_profile_cost = _row_cost(budget, PROFILE_EVENT, PROFILE_COST) + (
+            _row_cost(budget, REVIEW_EVENT, REVIEW_COST) * max_reviews if include_reviews
+            else Decimal("0"))
         affordable = _budget_units(per_profile_cost)
         targets = profile_urls if affordable is None else profile_urls[:max(1, affordable)]
         if (skipped := len(profile_urls) - len(targets)) > 0:
