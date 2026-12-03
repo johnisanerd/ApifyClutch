@@ -25,6 +25,11 @@ the shared `apify-run-state` package. The same package tells a restarted run
 (a migration, a reboot, a resurrect) what its dataset already holds, so nothing
 is stored or charged twice, and it ends the run on its own shortly before the
 time limit, with its rows kept, instead of letting the platform kill it.
+
+Spending limit: the run asks whether the customer's limit still covers a row
+before it fetches a page, before it starts a row and before it stores one; a
+row the limit cannot pay for is neither fetched nor stored nor charged. The
+opt-in business-email add-on is charged after its row is stored, never before.
 """
 
 from __future__ import annotations
@@ -60,7 +65,7 @@ from .clutch import (
     review_page_url,
     search_url,
 )
-from .enrich_addon import EnrichCut, enrich_requested, maybe_enrich_business_rows
+from .enrich_addon import AddonCharges, EnrichCut, enrich_requested, maybe_enrich_business_rows
 from .fetcher import build_fetcher
 
 load_dotenv()
@@ -382,10 +387,13 @@ class _Batch:
     def over(self) -> bool:
         return self.reason is not None or self.capped or self.allowance_spent
 
-    def halt(self, need_seconds: float) -> bool:
+    def halt(self, need_seconds: float, event: str | None = None) -> bool:
         """Asked before anything new is started. True, with the reason kept,
-        when the run was told to stop (abort, migration) or fewer than
-        `need_seconds` are left on its clock.
+        when the run was told to stop (abort, migration), fewer than
+        `need_seconds` are left on its clock, or, with `event`, the customer's
+        spending limit no longer covers one more row of that event and the
+        platform's fee for storing it. Nothing is fetched for a row that
+        cannot be paid for.
 
         The shared package lets the very first unit of a run use the exit
         margin; this Actor does not: at 128 MB the process needs up to 20 s to
@@ -397,7 +405,8 @@ class _Batch:
             elif state.clock.out_of_time(need_seconds):
                 self.reason = TIME
             else:
-                self.reason = state.why_stop(need_seconds=need_seconds)
+                self.reason = state.why_stop(need_seconds=need_seconds, event=event,
+                                             rows_per_unit=1 if event else 0)
         return self.reason is not None
 
     async def upstream(self, awaitable):
@@ -415,17 +424,21 @@ class _Batch:
 
         Returns True when the run must stop here; the row itself may or may
         not have been delivered. A company row gets the opt-in business-email
-        lookup first, as before.
+        lookup first, as before; what the lookup costs is charged after the
+        row is stored (see `charge_addon`).
         """
         with_addon = enrichable and self.enrich
-        if self.halt(ENRICH_NEED_SECONDS if with_addon else ROW_NEED_SECONDS):
+        if self.halt(ENRICH_NEED_SECONDS if with_addon else ROW_NEED_SECONDS, event=event):
             return True
+        addon: AddonCharges | None = None
         if with_addon:
             left = self.state.clock.left()
+            addon = AddonCharges(Actor, self.state.budget, event)
             try:
                 enriched = await self.upstream(maybe_enrich_business_rows(
                     [row], actor_input=self.actor_input, actor=Actor,
                     time_left=None if left is None else left - ROW_NEED_SECONDS,
+                    charges=addon,
                 ))
             except Stopped:
                 return True
@@ -446,6 +459,9 @@ class _Batch:
             if await self.guard.record(event, delivery.charged):
                 self.allowance_spent = True
                 stop = True
+            if addon is not None and addon.events and delivery.stop != ERROR:
+                if not await self.charge_addon(addon):
+                    return True
         if delivery.stop:
             self.reason = self.reason or delivery.stop
             stop = True
@@ -453,6 +469,25 @@ class _Batch:
             Actor.log.warning(
                 f"Charge limit reached after {self.total} {noun}(s). Stopping early.")
         return stop
+
+    async def charge_addon(self, addon: AddonCharges) -> bool:
+        """Charge what the business-email lookup of the row just stored costs.
+        False when a charge could not be made and the run has to stop.
+
+        The lookup was only allowed these charges because the spending limit
+        covered them on top of the row, so they fit. The SDK's limit flag on
+        one of them means no further lookup fits; rows without a lookup may
+        still fit, so the run goes on and the next row decides.
+        """
+        for name, count in addon.events.items():
+            try:
+                await Actor.charge(name, count=count)
+            except Exception as exc:  # noqa: BLE001
+                exc_name = type(exc).__name__
+                Actor.log.warning(f"Could not charge the {name} event ({exc_name}); stopping.")
+                self.reason = self.reason or ERROR
+                return False
+        return True
 
     # ------------------------------------------------------------------
     # directory mode
@@ -548,7 +583,7 @@ class _Batch:
         # Pages finished before a restart are not read again.
         pending = [t for t in targets if not state.is_done(t["unit"])]
         for start in range(0, len(pending), CHUNK):
-            if self.over or self.halt(FETCH_NEED_SECONDS):
+            if self.over or self.halt(FETCH_NEED_SECONDS, event=LISTING_EVENT):
                 break
             chunk = pending[start:start + CHUNK]
             Actor.log.info(f"Chunk {start // CHUNK + 1}: {len(chunk)} directory page(s).")
@@ -624,7 +659,7 @@ class _Batch:
                 f"Continuing with the {len(kept)} profile(s) the search found before the restart.")
             return list(kept)
 
-        if self.halt(FETCH_NEED_SECONDS):
+        if self.halt(FETCH_NEED_SECONDS, event=PROFILE_EVENT):
             return None
         await Actor.set_status_message(f"Searching {len(queries)} query/queries.")
         try:
@@ -701,9 +736,12 @@ class _Batch:
                    if occurrences[url] > 1 or not state.is_done(unit)]
 
         for start in range(0, len(pending), CHUNK):
-            if self.over or self.halt(FETCH_NEED_SECONDS):
-                break
             chunk = pending[start:start + CHUNK]
+            # The first company of the chunk needs its profile row paid for,
+            # or, when that row was delivered before a restart, one review.
+            first_event = REVIEW_EVENT if self.before.get(chunk[0][1], 0) > 0 else PROFILE_EVENT
+            if self.over or self.halt(FETCH_NEED_SECONDS, event=first_event):
+                break
             Actor.log.info(f"Chunk {start // CHUNK + 1}: {len(chunk)} profile(s).")
             try:
                 results = await self.upstream(self.fetch_many(
@@ -792,7 +830,7 @@ class _Batch:
         page = 2
         while (collected < max_reviews and collected < declared
                and page <= MAX_PAGES_PER_DIRECTORY):
-            if self.halt(FETCH_NEED_SECONDS):
+            if self.halt(FETCH_NEED_SECONDS, event=REVIEW_EVENT):
                 return False
             r = await self.upstream(fetcher.fetch(
                 review_page_url(profile_url, page), start_tier="unblocker", clock=state.clock))

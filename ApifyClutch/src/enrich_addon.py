@@ -3,12 +3,23 @@
 Never raises into the host run. Opt-in via ``enrichBusinessEmail`` (default False).
 Uses BounceVerify for verification and ``maxBusinessEmailsPerRun`` to cap charged
 attempts (miss fees included).
+
+Charging order: the library decides during the lookup what the row costs (a
+verified address, or the attempt fee when work was done and none was found).
+Those charges are not made there. ``AddonCharges`` answers the library the way
+the SDK would and keeps what it accepted; the caller makes the charges once the
+row is stored, so nothing is charged for a row that is not delivered.
 """
 
 from __future__ import annotations
 
 import asyncio
+from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
+
+# The platform's own fee per stored row.
+ROW_FEE_EVENT = "apify-default-dataset-item"
 
 _BUSINESS_EVENTS = (
     "business-email-lookup",
@@ -33,12 +44,67 @@ def enrich_requested(actor_input: dict[str, Any]) -> bool:
     return bool(actor_input.get("enrichBusinessEmail", False))
 
 
+class AddonCharges:
+    """The add-on charges of one row, held back until the row is stored.
+
+    Stands in for the Actor while the library works. Each charge the library
+    asks for is answered at once, as the SDK would answer it: accepted, or
+    refused when the spending limit does not cover it on top of the row itself
+    (the row's own event and the platform's row fee, which are charged first).
+    A refused charge bills nothing and the library withholds what it would
+    have sold, exactly as when the SDK refuses a charge. Accepted charges are
+    kept in ``events`` (``{event: count}``); the caller charges them after the
+    row is in the dataset and drops them when it is not.
+
+    ``budget`` is the run's spending-limit guard (``RunState.budget``) and
+    ``row_event`` the event of the row being enriched. Without a budget every
+    charge is accepted.
+    """
+
+    def __init__(self, actor: Any, budget: Any = None, row_event: str | None = None) -> None:
+        self.log = getattr(actor, "log", None)
+        self._budget = budget
+        self._row_event = row_event
+        self.events: dict[str, int] = {}
+
+    def left_usd(self) -> Decimal | None:
+        """Money left for the add-on: what the run may still spend, less the
+        row's own cost and the charges already accepted. None means no limit."""
+        if self._budget is None:
+            return None
+        left = self._budget.left_usd()
+        if left is None:
+            return None
+        left -= self._budget.price(self._row_event) + self._budget.price(ROW_FEE_EVENT)
+        for name, count in self.events.items():
+            left -= self._budget.price(name) * count
+        return left
+
+    # -- the part of the SDK the library's charging adapter uses
+    def get_charging_manager(self) -> "AddonCharges":
+        return self
+
+    def get_max_total_charge_usd(self) -> Decimal | None:
+        return self.left_usd()
+
+    def calculate_total_charged_amount(self) -> Decimal:
+        return Decimal(0)
+
+    async def charge(self, event_name: str, *, count: int = 1) -> Any:
+        left = self.left_usd()
+        if left is not None and self._budget.price(event_name) * count > left:
+            return SimpleNamespace(charged_count=0, event_charge_limit_reached=True)
+        self.events[event_name] = self.events.get(event_name, 0) + count
+        return SimpleNamespace(charged_count=count, event_charge_limit_reached=False)
+
+
 async def maybe_enrich_business_rows(
     rows: list[dict[str, Any]],
     *,
     actor_input: dict[str, Any],
     actor: Any,
     time_left: float | None = None,
+    charges: AddonCharges | None = None,
     fetcher: Any = None,
     verifier: Any = None,
 ) -> list[dict[str, Any]]:
@@ -52,6 +118,10 @@ async def maybe_enrich_business_rows(
     limit). A lookup still in flight when it runs out is abandoned and
     ``EnrichCut`` is raised. ``fetcher`` and ``verifier`` replace the
     production website fetcher and verifier in offline tests.
+
+    On the platform nothing is charged in here. What the lookup costs is left
+    in ``charges.events`` for the caller to charge once the row is stored; when
+    the lookup is cut, times out or fails, ``charges.events`` is left empty.
     """
     if not rows:
         return rows
@@ -105,8 +175,12 @@ async def maybe_enrich_business_rows(
                     f"lookup ${prices['business-email-lookup']}). "
                     "Apify will not invoice these until they appear in pricing info."
                 )
+            # The adapter gets the stand-in, not the Actor: charges are kept
+            # for the caller instead of being made before the row exists.
+            if charges is None:
+                charges = AddonCharges(actor)
             charge: Any = ApifyChargingAdapter(
-                actor, prices, platform_events=resolved.platform_events
+                charges, prices, platform_events=resolved.platform_events
             )
         else:
             charge = DryRunCharger(per_event_prices=prices)
@@ -135,6 +209,9 @@ async def maybe_enrich_business_rows(
         try:
             return await asyncio.wait_for(lookup, timeout=limit)
         except asyncio.TimeoutError:
+            # Abandoned mid-way: whatever it had decided to charge is dropped.
+            if charges is not None:
+                charges.events.clear()
             if by_clock:
                 raise EnrichCut() from None
             actor.log.warning(
@@ -149,6 +226,8 @@ async def maybe_enrich_business_rows(
     except EnrichCut:
         raise
     except Exception as exc:  # noqa: BLE001 - never fail the host
+        if charges is not None:
+            charges.events.clear()
         actor.log.warning(
             f"business email enrichment skipped after error: {type(exc).__name__}"
         )
