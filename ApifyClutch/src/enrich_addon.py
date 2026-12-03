@@ -143,9 +143,9 @@ async def maybe_enrich_business_rows(
         from enrich_core.price_book import load_price_book
         from enrich_core.verifiers import BounceVerifyVerifier
     except ImportError as exc:
+        exc_name = type(exc).__name__
         actor.log.warning(
-            f"enrichBusinessEmail requested but email-enrich is not installed: "
-            f"{type(exc).__name__}"
+            f"enrichBusinessEmail requested but email-enrich is not installed: {exc_name}"
         )
         return rows
 
@@ -228,7 +228,6 @@ async def maybe_enrich_business_rows(
     except Exception as exc:  # noqa: BLE001 - never fail the host
         if charges is not None:
             charges.events.clear()
-        actor.log.warning(
-            f"business email enrichment skipped after error: {type(exc).__name__}"
-        )
+        exc_name = type(exc).__name__
+        actor.log.warning(f"business email enrichment skipped after error: {exc_name}")
         return rows

@@ -43,6 +43,8 @@ patch_unknown_run_origins()
 
 import asyncio
 import datetime
+import os
+import traceback
 from collections import Counter
 from decimal import Decimal
 
@@ -166,6 +168,19 @@ async def _push_error(label: str, message: str, error_type: str = "FetchError") 
         "error_type": error_type,
         "fetched_at": _now(),
     }))
+
+
+def _describe_failure(failure: BaseException) -> str:
+    """An unexpected error, safe for the run log: its type and the places in
+    this Actor's own source it passed through (`main.py:812 < main.py:640`,
+    innermost first). Never its message and never a frame outside `src/`."""
+    own_dir = os.path.dirname(os.path.abspath(__file__))
+    places: list[str] = []
+    for frame in reversed(traceback.extract_tb(failure.__traceback__)):
+        if os.path.dirname(os.path.abspath(frame.filename)) == own_dir:
+            places.append(f"{os.path.basename(frame.filename)}:{frame.lineno}")
+    kind = type(failure).__name__
+    return f"{kind} at {' < '.join(places[:6])}" if places else kind
 
 
 def _formats(actor_input: dict) -> set[str]:
@@ -613,8 +628,10 @@ class _Batch:
                 if self.over:
                     break
                 if isinstance(item, BaseException):
-                    Actor.log.warning(
-                        f"Directory page fetch raised: {type(item).__name__}: {item}")
+                    # The type only: the text of a client error carries the
+                    # request and proxy address.
+                    raised = type(item).__name__
+                    Actor.log.warning(f"Directory page fetch raised: {raised}")
                     await _push_error("directory", "the page could not be read")
                     await state.unit_done(target["unit"], log=False)
                     continue
@@ -968,11 +985,15 @@ async def main() -> None:
     async with Actor:
         try:
             await _run()
-        except Exception:  # noqa: BLE001
-            # A raised _run() must not exit silently with 0 rows. Log the full
-            # traceback and surface an error row so the failure is visible.
-            import traceback
-            Actor.log.error(f"Run failed: {traceback.format_exc()}")
+        except Exception as failure:  # noqa: BLE001
+            # A raised _run() must not exit silently with 0 rows. Say what
+            # kind of error it was and where in this Actor's own code, and
+            # surface an error row so the failure is visible. The error's text
+            # and the full traceback stay out of the run log: they can carry a
+            # request address with proxy credentials, or the paths of the
+            # libraries underneath.
+            described = _describe_failure(failure)
+            Actor.log.error(f"Run failed: {described}")
             try:
                 await _push_error("run", "the run failed unexpectedly", "RunError")
             except Exception:  # noqa: BLE001

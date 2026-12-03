@@ -245,6 +245,54 @@ check("main pushes sanitized errors, not raw bodies",
       "res.error" in main_src and 'error_message": res.text' not in main_src)
 check("main never logs a proxy URL",
       "proxy_url" not in main_src.replace("proxy_urls", ""))
+# The same source-level guard for every module that writes to the run log.
+for _module in ("main.py", "enrich_addon.py"):
+    _interp = interpolated_names((SRC / _module).read_text()) & (_SENSITIVE_NAMES | {"item", "failure"})
+    check(f"{_module} never interpolates an exception into a message", not _interp, f"interpolates {_interp!r}")
+check("main never prints a traceback", "format_exc" not in main_src and "print_exc" not in main_src)
+
+
+# ---------------------------------------------------------------------------
+# 7. The same at run time, through the Actor's real main(): an error that is
+#    raised instead of returned must reach the run log as its type only.
+# ---------------------------------------------------------------------------
+sys.path.insert(0, str(HERE))
+from _fakes import LEAKY, FakeActor, Site, run_main  # noqa: E402
+
+_SECRETS = ("s3cret", "proxy.internal", "token=abc", "upstream-vendor", "Traceback", "site-packages")
+
+
+def _clean_everywhere(actor) -> bool:
+    text = actor.everything()
+    return not any(secret in text for secret in _SECRETS)
+
+
+# A directory page whose fetch raises (the fetcher normally returns its errors).
+_site = Site()
+_url = _site.add_directory("web-developers", "web", [3])
+_site.pages[f"{_url}.md"] = RuntimeError(LEAKY)
+_actor = FakeActor({"mode": "directory", "directoryUrls": [_url]})
+run_main(_actor, _site)
+check("a raised directory fetch: the log names the error's type",
+      "Directory page fetch raised: RuntimeError" in _actor.log.texts(), _actor.log.texts())
+check("a raised directory fetch: nothing of its text in rows, log, status or records", _clean_everywhere(_actor))
+check("a raised directory fetch: the usual error row",
+      [r.get("error_message") for r in _actor.errors()] == ["the page could not be read"], _actor.errors())
+
+# An error nobody expected, deep in a profile (the raw-HTML request raises).
+_site = Site()
+_profile = _site.add_profile("alpha", declared=3, first=3)
+_site.pages[_profile] = RuntimeError(LEAKY)
+_actor = FakeActor({"mode": "profiles", "profileUrls": ["alpha"], "outputFormats": ["json", "html"]})
+run_main(_actor, _site)
+_failed = [t for t in _actor.log.texts() if t.startswith("Run failed: ")]
+check("an unexpected error: one 'Run failed' line with the type and our own source places",
+      len(_failed) == 1 and _failed[0].startswith("Run failed: RuntimeError at ") and "main.py:" in _failed[0],
+      _failed)
+check("an unexpected error: no message text, no traceback, no library path anywhere", _clean_everywhere(_actor))
+check("an unexpected error: the usual error row",
+      [(r.get("error_type"), r.get("error_message")) for r in _actor.errors()]
+      == [("RunError", "the run failed unexpectedly")], _actor.errors())
 
 
 # ---------------------------------------------------------------------------
