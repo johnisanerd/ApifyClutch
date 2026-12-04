@@ -4,11 +4,11 @@ annotated-types==0.8.0
     # via pydantic
 anyio==4.15.0
     # via httpx
-apify==4.0.2
+apify==4.3.0
     # via
     #   apify-free-tier
     #   apifyclutch
-apify-client==3.2.0
+apify-client==3.5.1
     # via apify
 apify-free-tier @ https://github.com/johnisanerd/Apify-Free-Tier-Limiter/archive/refs/tags/v0.1.8.tar.gz
     # via apifyclutch
@@ -70,7 +70,7 @@ idna==3.19
     #   requests
     #   tldextract
     #   yarl
-impit==0.14.0
+impit==0.15.3
     # via
     #   apify
     #   apify-client
@@ -101,7 +101,9 @@ pydantic==2.13.4
 pydantic-core==2.46.4
     # via pydantic
 pydantic-settings==2.15.0
-    # via crawlee
+    # via
+    #   apify
+    #   crawlee
 python-dotenv==1.2.3
     # via
     #   apifyclutch
