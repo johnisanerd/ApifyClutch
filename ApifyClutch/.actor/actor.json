@@ -28,6 +28,7 @@
   "input": "./input_schema.json",
   "output": "./output_schema.json",
   "readme": "./README.md",
+  "webServerSchema": "./openapi.json",
   "dockerfile": "../Dockerfile",
   "storages": {
     "dataset": "./dataset_schema.json"

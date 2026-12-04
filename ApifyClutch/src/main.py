@@ -983,6 +983,13 @@ async def _run() -> None:
 
 async def main() -> None:
     async with Actor:
+        # Server Actor mode: started by the platform to answer HTTP requests
+        # (src/standby.py). Imported only here, so a batch run loads nothing
+        # of the server and nothing in the batch path below changes.
+        if getattr(getattr(Actor, "configuration", None), "meta_origin", None) == "STANDBY":
+            from .standby import serve
+            await serve()
+            return
         try:
             await _run()
         except Exception as failure:  # noqa: BLE001

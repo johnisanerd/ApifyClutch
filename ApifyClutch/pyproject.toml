@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "Apify Actor that collects structured records from a web data source."
 requires-python = ">=3.13"
 dependencies = [
+    "aiohttp>=3.9,<4",
     "apify==4.3.0",
     "apify-free-tier",
     "apify-run-state",

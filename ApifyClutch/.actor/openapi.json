@@ -1,0 +1,231 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Clutch.co Agency API",
+    "version": "1.0",
+    "description": "One Clutch.co company profile per HTTP call: name, rating, review count, pricing, service mix, focus areas, industries, locations and team size, plus the profile as LLM-ready markdown. The response holds the same profile row a batch run writes to its dataset. Each returned profile bills one profile-scraped event, the same as a one-profile batch run without reviews. Invalid input, a profile the site does not have and a page that could not be read in time are free. Directory pages, keyword searches, several profiles at once, client reviews, the raw html format and the business-email add-on run as a normal Actor run."
+  },
+  "servers": [
+    {
+      "url": "https://johnvc--clutch-agency-api.apify.actor"
+    }
+  ],
+  "paths": {
+    "/profile": {
+      "get": {
+        "summary": "One company profile",
+        "operationId": "companyProfile",
+        "parameters": [
+          {
+            "name": "profileUrl",
+            "in": "query",
+            "description": "One company: a Clutch profile URL (for example https://clutch.co/profile/ignite-visibility) or just its slug. Exactly one per request.",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "example": "ignite-visibility"
+          },
+          {
+            "name": "outputFormats",
+            "in": "query",
+            "description": "Formats of the profile row: json (structured fields) and markdown (the profile as markdown). Repeat the parameter or separate values with commas. Default: both.",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "json",
+                  "markdown"
+                ]
+              }
+            },
+            "style": "form",
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Profile"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadInput"
+          },
+          "402": {
+            "$ref": "#/components/responses/NotCharged"
+          },
+          "422": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "502": {
+            "$ref": "#/components/responses/NotRead"
+          },
+          "503": {
+            "$ref": "#/components/responses/BillingUnavailable"
+          }
+        }
+      },
+      "post": {
+        "summary": "One company profile (JSON body)",
+        "operationId": "companyProfilePost",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "profileUrl": {
+                    "type": "string",
+                    "description": "One company: a Clutch profile URL or just its slug.",
+                    "example": "https://clutch.co/profile/ignite-visibility"
+                  },
+                  "profileUrls": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 1,
+                    "description": "Accepted instead of profileUrl when it holds exactly one entry (the batch input's field)."
+                  },
+                  "outputFormats": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "json",
+                        "markdown"
+                      ]
+                    },
+                    "description": "Formats of the profile row. Default: both."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Profile"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadInput"
+          },
+          "402": {
+            "$ref": "#/components/responses/NotCharged"
+          },
+          "422": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "502": {
+            "$ref": "#/components/responses/NotRead"
+          },
+          "503": {
+            "$ref": "#/components/responses/BillingUnavailable"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "error_type": {
+            "type": "string"
+          },
+          "billedEvents": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "Profile": {
+        "description": "The profile row, as a batch run stores it, and what was billed.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "result": {
+                  "type": "object",
+                  "description": "The profile row (result_type 'profile')."
+                },
+                "cached": {
+                  "type": "boolean"
+                },
+                "billedEvents": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "integer"
+                  },
+                  "example": {
+                    "profile-scraped": 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "BadInput": {
+        "description": "Invalid input, or something a single HTTP request does not offer (several companies, directory pages, searches, reviews, the html format, the business-email add-on). Not billed.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotCharged": {
+        "description": "The caller's account could not be charged, or a free-plan caller has used this month's free allowance. No result returned, nothing billed.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "The site has no such profile. Not billed.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotRead": {
+        "description": "The profile could not be read in time. Not billed.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "BillingUnavailable": {
+        "description": "Billing was temporarily unavailable, so no result was returned. Not billed. Try again.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    }
+  }
+}
