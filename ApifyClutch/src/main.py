@@ -753,7 +753,9 @@ class _Batch:
             Actor.log.warning(
                 f"Processing {len(targets)} of {len(profile_urls)} profile(s); {skipped} "
                 f"skipped (run budget). Raise the budget or split the run.")
-        state.total_units = len(targets)
+        # The status message counts profiles out of those the customer asked
+        # for, not out of the ones the budget estimate kept.
+        state.total_units = len(profile_urls)
 
         await Actor.set_status_message(f"Collecting {len(targets)} company profile(s).")
 
@@ -813,6 +815,14 @@ class _Batch:
                 if finished:
                     await state.unit_done(unit, log=False)
 
+    def _reviews_follow(self, row: dict, reviews: list) -> bool:
+        """Whether reviews of this profile would still be delivered after its
+        profile row: reviews were asked for and the page carries some, or the
+        profile declares some that the review pages would bring."""
+        if not self.plan["include_reviews"]:
+            return False
+        return bool(reviews[:self.plan["max_reviews"]]) or (row.get("review_count") or 0) > 0
+
     async def one_profile(self, profile_url: str, text: str) -> bool:
         """Deliver one company: its profile row, then its reviews page by page.
         True when the profile is finished, False when the run had to stop or
@@ -833,9 +843,15 @@ class _Batch:
             # The profile row is already in the dataset (stored and charged
             # before the restart); only its remaining reviews are left.
             self.before[profile_url] -= 1
-        elif await self.deliver({**row, "fetched_at": _now()}, PROFILE_EVENT,
-                                unit=profile_url, noun="profile", enrichable=True):
-            return False
+        else:
+            stored_before = self.total
+            if await self.deliver({**row, "fetched_at": _now()}, PROFILE_EVENT,
+                                  unit=profile_url, noun="profile", enrichable=True):
+                # The run stops here. A profile whose row was stored and that
+                # has no reviews to follow is finished (and counted so in the
+                # status message); one with reviews still to come is not, so
+                # a resurrect continues with its reviews.
+                return self.total > stored_before and not self._reviews_follow(row, reviews)
 
         if not plan["include_reviews"]:
             return True

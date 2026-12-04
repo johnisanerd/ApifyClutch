@@ -448,4 +448,50 @@ check("local run: rows enriched, nothing charged",
       len(actor.results()) == 3 and actor.charges == []
       and actor.results()[0].get("business_email") == "info@web-co-0.agency-site.test", actor.charges)
 
+# --------------------------------------------------------------------------- the status of a capped profile run
+# Found on beta 0.9.1 (6 profiles, limit $0.008, BRONZE): the budget estimate kept
+# 3, all 3 were stored and charged, the flag after the third ended the run, and
+# the status said "2 of 3 profile(s)": the last profile was not counted and the
+# total was the estimate's, not the 6 asked for.
+for plus_one, sdk in SDK_RULES:
+    site = Site()
+    slugs = [f"co-{i}" for i in range(6)]
+    for slug in slugs:
+        site.add_profile(slug)
+    run_input = {"mode": "profiles", "profileUrls": slugs, "includeReviews": False}
+    actor = FakeActor(run_input, max_total="0.008", plus_one=plus_one)
+    run_main(actor, site)
+    check(f"{sdk}: capped profiles: 3 stored and charged",
+          len(actor.results()) == 3 and events(actor) == {PROFILE: 3}, (len(actor.results()), events(actor)))
+    check(f"{sdk}: capped profiles: the status counts all 3 out of the 6 asked for",
+          actor.terminal() == ["Stopped after 3 of 6 profile(s) and 3 row(s): " + BUDGET_TEXT
+                               + ". Everything charged was delivered. Raise the limit to get more."],
+          actor.terminal())
+    again = actor.restart(max_total="0.02")
+    run_main(again, site)
+    check(f"{sdk}: capped profiles resurrected with a higher limit: the other 3, none twice",
+          sorted(r["slug"] for r in again.results()) == sorted(slugs) and events(again) == {PROFILE: 6},
+          ([r["slug"] for r in again.results()], events(again)))
+
+    # A profile whose reviews are still to come is not counted as finished:
+    # a resurrect delivers its reviews and not its profile row again.
+    site = Site()
+    site.add_profile("alpha", declared=12, first=10)
+    site.add_profile("beta")
+    actor = FakeActor({"mode": "profiles", "profileUrls": ["alpha", "beta"]}, max_total="0.0027",
+                      plus_one=plus_one)
+    run_main(actor, site)
+    check(f"{sdk}: reviews to come: only the profile row, and it is not counted as finished",
+          len(actor.results()) == 1
+          and actor.terminal() == ["Stopped after 0 of 2 profile(s) and 1 row(s): " + BUDGET_TEXT
+                                   + ". Everything charged was delivered. Raise the limit to get more."],
+          (len(actor.results()), actor.terminal()))
+    again = actor.restart(max_total="1")
+    run_main(again, site)
+    kinds = [r["result_type"] for r in again.results()]
+    check(f"{sdk}: reviews to come, resurrected: 12 reviews and beta, one alpha profile row",
+          kinds.count("profile") == 2 and kinds.count("review") == 12
+          and sum(r.get("slug") == "alpha" for r in again.results() if r["result_type"] == "profile") == 1,
+          kinds)
+
 finish("spending-limit")
