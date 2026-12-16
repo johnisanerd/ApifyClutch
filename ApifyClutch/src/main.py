@@ -70,7 +70,8 @@ from .clutch import (
     search_url,
 )
 from .enrich_addon import AddonCharges, EnrichCut, enrich_requested, maybe_enrich_business_rows
-from .fetcher import PROXY_SETUP_SECONDS, build_fetcher
+from .fetcher import PROXY_SETUP_SECONDS, TIMEOUT_SECONDS, build_fetcher
+from .progress import OFF as NO_PROGRESS, Progress
 
 load_dotenv()
 
@@ -128,6 +129,11 @@ ROW_NEED_SECONDS = 3.0
 # waits for a verification; it is only started with this much time left, and
 # the lookup is cut ROW_NEED_SECONDS before the clock runs out.
 ENRICH_NEED_SECONDS = 30.0
+
+# Progress messages near a limit: said once, this long before the run's clock
+# runs out, and when this few more rows fit under the spending limit.
+NEAR_TIME_SECONDS = 60.0
+NEAR_LIMIT_ROWS = 10
 
 FINISHED_MESSAGE = (
     "This run had already finished. Nothing was fetched, stored or charged again. "
@@ -402,8 +408,10 @@ def _review_identity(review: dict) -> tuple:
 class _Batch:
     """One batch run: its state, its row counter and why it has to stop."""
 
-    def __init__(self, state: RunState, guard, fetcher, plan: dict, actor_input: dict) -> None:
+    def __init__(self, state: RunState, guard, fetcher, plan: dict, actor_input: dict,
+                 progress: Progress | None = None) -> None:
         self.state = state
+        self.progress = progress if progress is not None else NO_PROGRESS
         self.guard = guard
         self.fetcher = fetcher
         self.plan = plan
@@ -415,6 +423,12 @@ class _Batch:
         self.enrich = enrich_requested(actor_input)
         # Rows of each profile the dataset held when this container started.
         self.before: dict[str, int] = dict(state.resume.delivered.by_unit)
+        # For the progress messages and the end summary (this container only).
+        self.new_rows: Counter = Counter()    # result rows stored, by type
+        self.failed: Counter = Counter()      # pages that could not be read, by kind
+        self.unreadable = 0                   # profile rows without a company name
+        self.warned_time = False
+        self.warned_budget = False
 
     @property
     def over(self) -> bool:
@@ -442,6 +456,52 @@ class _Batch:
                                              rows_per_unit=1 if event else 0)
         return self.reason is not None
 
+    async def watch_limits(self, event: str | None = None) -> None:
+        """Say once, before it stops the run, that the time limit or the
+        spending limit is close."""
+        progress, state = self.progress, self.state
+        if not self.warned_time:
+            left = state.clock.left()
+            if left is not None and left < NEAR_TIME_SECONDS:
+                self.warned_time = True
+                await progress.status(
+                    f"Close to the time limit: about {int(left + EXIT_MARGIN_SECONDS)} s left before "
+                    "the run's timeout. Finishing the work in progress, then stopping with "
+                    "everything saved.", force=True)
+        if event and not self.warned_budget:
+            fit = state.budget.fits(event, rows_per_unit=1)
+            if fit is not None and 0 < fit <= NEAR_LIMIT_ROWS:
+                self.warned_budget = True
+                await progress.status(
+                    f"Close to the spending limit: about {fit} more row(s) fit under the maximum "
+                    "cost per run, or your account's remaining usage limit.", force=True)
+
+    def problems(self) -> str:
+        """What did not come back right in this container, in plain
+        sentences ("" when nothing)."""
+        out = []
+        for what in ("directory page", "search page", "profile", "review page"):
+            if (n := self.failed.get(what)):
+                out.append(f"{n} {what}(s) could not be read; the error rows in the dataset say why.")
+        if self.unreadable:
+            out.append(f"{self.unreadable} profile page(s) came back in a layout this Actor could not "
+                       "fully read (no company name found); those rows were saved as received.")
+        return " ".join(out)
+
+    def summary(self) -> str:
+        """The end-of-run summary line."""
+        got = [f"{n} {kind}(s)" for kind in RESULT_TYPES if (n := self.new_rows.get(kind))]
+        saved = " and ".join(got) if got else "no new rows"
+        if (earlier := self.state.resume.rows):
+            text = (f"Summary: {saved} saved since the restart; {self.total} row(s) in total, "
+                    f"with the {earlier} saved before it")
+        else:
+            text = f"Summary: {saved} saved in this run"
+        text += "."
+        if (extra := self.problems()):
+            text += " " + extra
+        return text
+
     async def upstream(self, awaitable):
         """Await upstream work; abandon it the moment the run is aborted or is
         being moved to another server. Raises Stopped with the reason kept."""
@@ -461,18 +521,23 @@ class _Batch:
         row is stored (see `charge_addon`).
         """
         with_addon = enrichable and self.enrich
+        await self.watch_limits(event)
         if self.halt(ENRICH_NEED_SECONDS if with_addon else ROW_NEED_SECONDS, event=event):
             return True
         addon: AddonCharges | None = None
         if with_addon:
             left = self.state.clock.left()
             addon = AddonCharges(Actor, self.state.budget, event)
+            company = row.get("name") or "a company"
+            await self.progress.status(
+                f"Looking up a business email for {company}; this can take a few minutes.")
             try:
-                enriched = await self.upstream(maybe_enrich_business_rows(
-                    [row], actor_input=self.actor_input, actor=Actor,
-                    time_left=None if left is None else left - ROW_NEED_SECONDS,
-                    charges=addon,
-                ))
+                async with self.progress.heartbeat(f"looking up a business email for {company}"):
+                    enriched = await self.upstream(maybe_enrich_business_rows(
+                        [row], actor_input=self.actor_input, actor=Actor,
+                        time_left=None if left is None else left - ROW_NEED_SECONDS,
+                        charges=addon,
+                    ))
             except Stopped:
                 return True
             except EnrichCut:
@@ -486,6 +551,7 @@ class _Batch:
         stop = False
         if delivery.pushed:
             self.total += delivery.pushed
+            self.new_rows[row.get("result_type") or "row"] += delivery.pushed
             # The free-tier guard is told about every charge, as it was when it
             # made the charge itself. True means the monthly allowance is spent;
             # the guard has already said so in the log, the status and a row.
@@ -569,9 +635,13 @@ class _Batch:
                                     "expect": "provider__title-link", "kind": "html",
                                     "unit": f"{index}:{page}"})
         state.total_units = len(targets)
+        pages = len(targets)
+        for number, target in enumerate(targets, 1):
+            target["n"] = number
+        progress = self.progress
 
-        await Actor.set_status_message(
-            f"Reading {len(targets)} directory page(s) from {len(directory_urls)} URL(s).")
+        await progress.status(
+            f"Reading {len(targets)} directory page(s) from {len(directory_urls)} URL(s).", force=True)
         # Companies the dataset already lists (empty on a first start).
         seen_companies: set[str | None] = set(state.keys)
 
@@ -579,7 +649,7 @@ class _Batch:
             return (parse_directory_markdown(text, tgt["url"]) if tgt["kind"] == "md"
                     else parse_directory_html(text, tgt["url"]))
 
-        async def fetch_dir_chunk(items: list[dict]) -> list:
+        async def fetch_dir_chunk(items: list[dict], counter: dict) -> list:
             sem = asyncio.Semaphore(CONCURRENCY)
 
             async def one(t: dict):
@@ -589,7 +659,7 @@ class _Batch:
                 async with sem:
                     best_rows: list = []
                     best_res = None
-                    for _ in range(DIR_MAX_TRIES):
+                    for attempt in range(1, DIR_MAX_TRIES + 1):
                         res = await fetcher.fetch(
                             t["fetch"], expect=t["expect"], start_tier="unblocker",
                             clock=state.clock)
@@ -598,14 +668,28 @@ class _Batch:
                             # partial read is not delivered: the page is read
                             # again after a resurrect.
                             return t, res, []
+                        again = attempt < DIR_MAX_TRIES
                         if not res.ok:
                             best_res = best_res or res
+                            if again:
+                                await progress.status(
+                                    f"Directory page {t['n']} of {pages} could not be read; "
+                                    f"trying again (try {attempt + 1} of {DIR_MAX_TRIES}).")
                             continue
                         rows = _parse_dir(res.text, t)
                         if len(rows) > len(best_rows):
                             best_rows, best_res = rows, res
                         if len(rows) >= DIR_FULL_ROWS:
                             break
+                        if again:
+                            await progress.status(
+                                f"Directory page {t['n']} of {pages} came back with {len(rows)} "
+                                f"companies; reading it again for a fuller copy "
+                                f"(try {attempt + 1} of {DIR_MAX_TRIES}).")
+                    counter["read"] += 1
+                    await progress.status(
+                        f"Directory page {t['n']} of {pages} read: {len(best_rows)} companies "
+                        f"listed ({counter['read']} of {len(items)} in this batch).")
                     return t, best_res, best_rows
 
             # return_exceptions=True: a raised fetch must never bubble out and
@@ -615,13 +699,25 @@ class _Batch:
 
         # Pages finished before a restart are not read again.
         pending = [t for t in targets if not state.is_done(t["unit"])]
+        batches = -(-len(pending) // CHUNK)
         for start in range(0, len(pending), CHUNK):
+            if not self.over:
+                await self.watch_limits(LISTING_EVENT)
             if self.over or self.halt(FETCH_NEED_SECONDS, event=LISTING_EVENT):
                 break
             chunk = pending[start:start + CHUNK]
-            Actor.log.info(f"Chunk {start // CHUNK + 1}: {len(chunk)} directory page(s).")
+            number = start // CHUNK + 1
+            Actor.log.info(f"Chunk {number}: {len(chunk)} directory page(s).")
+            await progress.status(
+                f"Reading {len(chunk)} directory page(s) (batch {number} of {batches}), up to "
+                f"{CONCURRENCY} at a time; a slow page can take up to {TIMEOUT_SECONDS} s per try.",
+                force=True)
+            counter = {"read": 0}
             try:
-                results = await self.upstream(fetch_dir_chunk(chunk))
+                async with progress.heartbeat(
+                        lambda: f"reading directory batch {number} of {batches}, "
+                                f"{counter['read']} of {len(chunk)} page(s) read"):
+                    results = await self.upstream(fetch_dir_chunk(chunk, counter))
             except Stopped:
                 break
             for target, item in zip(chunk, results):
@@ -633,6 +729,9 @@ class _Batch:
                     raised = type(item).__name__
                     Actor.log.warning(f"Directory page fetch raised: {raised}")
                     await _push_error("directory", "the page could not be read")
+                    self.failed["directory page"] += 1
+                    await progress.status(
+                        f"Directory page {target['n']} of {pages} could not be read; going on.")
                     await state.unit_done(target["unit"], log=False)
                     continue
                 tgt, res, rows = item
@@ -646,6 +745,9 @@ class _Batch:
                 if res is None or not res.ok:
                     await _push_error(
                         tgt["url"], (res.error if res else None) or "the page could not be read")
+                    self.failed["directory page"] += 1
+                    await progress.status(
+                        f"Directory page {tgt['n']} of {pages} could not be read; going on.")
                     await state.unit_done(tgt["unit"], log=False)
                     continue
                 if not rows:
@@ -656,11 +758,13 @@ class _Batch:
                         await _push_error(tgt["url"],
                                           "the directory page returned no companies",
                                           "EmptyDirectory")
+                        self.failed["directory page"] += 1
                     else:
                         # A later page with nothing is the end of pagination.
                         Actor.log.info("No listings on this page; treating as end of results.")
                     await state.unit_done(tgt["unit"], log=False)
                     continue
+                page_start = self.total
                 for row in rows:
                     if self.total >= max_items:
                         self.capped = True
@@ -677,6 +781,9 @@ class _Batch:
                     seen_companies.add(key)
                 else:
                     await state.unit_done(tgt["unit"], log=False)
+                    await progress.status(
+                        f"Directory page {tgt['n']} of {pages} done: {self.total - page_start} new "
+                        f"listing(s) saved, {self.total} row(s) in total.")
 
     # ------------------------------------------------------------------
     # profiles and search modes
@@ -694,12 +801,22 @@ class _Batch:
                 f"Continuing with the {len(kept)} profile(s) the search found before the restart.")
             return list(kept)
 
+        await self.watch_limits(PROFILE_EVENT)
         if self.halt(FETCH_NEED_SECONDS, event=PROFILE_EVENT):
             return None
-        await Actor.set_status_message(f"Searching {len(queries)} query/queries.")
+        progress = self.progress
+        await progress.status(f"Searching {len(queries)} query/queries.", force=True)
+        counter = {"read": 0}
+
+        async def one_read() -> None:
+            counter["read"] += 1
+            await progress.status(f"Search {counter['read']} of {len(queries)} read.")
+
         try:
-            results = await self.upstream(
-                self.fetch_many([search_url(q) for q in queries], expect="/profile/"))
+            async with progress.heartbeat(
+                    lambda: f"running {len(queries)} search(es), {counter['read']} read"):
+                results = await self.upstream(self.fetch_many(
+                    [search_url(q) for q in queries], expect="/profile/", on_each=one_read))
         except Stopped:
             return None
         found: list[str] = []
@@ -709,6 +826,7 @@ class _Batch:
                 return None
             if isinstance(res, BaseException) or res is None or not res.ok:
                 await _push_error("search", "the search page could not be read")
+                self.failed["search page"] += 1
                 continue
             found.extend(parse_search_html(res.text))
         # De-duplicate while preserving discovery order.
@@ -717,12 +835,12 @@ class _Batch:
         if not profile_urls:
             await _fail("No company profiles matched those search queries.", "NoResults")
             return None
-        Actor.log.info(f"Search found {len(profile_urls)} profile(s).")
+        await progress.status(f"Search found {len(profile_urls)} profile(s).", force=True)
         state.cursor = {"found": profile_urls}
         await state.tick()
         return profile_urls
 
-    async def fetch_many(self, urls: list[str], expect: str | None = None) -> list:
+    async def fetch_many(self, urls: list[str], expect: str | None = None, on_each=None) -> list:
         """Fetch a chunk concurrently, preserving input order.
 
         Every fetch goes through Unblocker (the platform's datacenter egress
@@ -736,7 +854,10 @@ class _Batch:
 
         async def one(u: str):
             async with sem:
-                return await fetch_page_twice(fetcher, u, expect=expect, clock=clock)
+                res = await fetch_page_twice(fetcher, u, expect=expect, clock=clock)
+                if on_each is not None:
+                    await on_each()
+                return res
         return await asyncio.gather(*(one(u) for u in urls), return_exceptions=True)
 
     async def run_profiles(self, profile_urls: list[str]) -> None:
@@ -757,7 +878,8 @@ class _Batch:
         # for, not out of the ones the budget estimate kept.
         state.total_units = len(profile_urls)
 
-        await Actor.set_status_message(f"Collecting {len(targets)} company profile(s).")
+        progress = self.progress
+        await progress.status(f"Collecting {len(targets)} company profile(s).", force=True)
 
         # Each profile is one unit of the run, named by its slug (a URL given
         # twice gets "#1", "#2" on its repeats, and is delivered twice, as before).
@@ -767,6 +889,9 @@ class _Batch:
             slug = url.rsplit("/", 1)[-1]
             units.append((slug if not occurrences[url] else f"{slug}#{occurrences[url]}", url))
             occurrences[url] += 1
+        # Each unit's place in the list, for the progress messages.
+        number_of = {unit: n for n, (unit, _url) in enumerate(units, 1)}
+        count = len(units)
         # Profiles finished before a restart are not read again. A URL that is
         # in the input more than once is always read again instead: the rows
         # the dataset holds for it cannot be told apart by occurrence, so they
@@ -774,17 +899,36 @@ class _Batch:
         pending = [(unit, url) for unit, url in units
                    if occurrences[url] > 1 or not state.is_done(unit)]
 
+        batches = -(-len(pending) // CHUNK)
         for start in range(0, len(pending), CHUNK):
             chunk = pending[start:start + CHUNK]
             # The first company of the chunk needs its profile row paid for,
             # or, when that row was delivered before a restart, one review.
             first_event = REVIEW_EVENT if self.before.get(chunk[0][1], 0) > 0 else PROFILE_EVENT
+            if not self.over:
+                await self.watch_limits(first_event)
             if self.over or self.halt(FETCH_NEED_SECONDS, event=first_event):
                 break
-            Actor.log.info(f"Chunk {start // CHUNK + 1}: {len(chunk)} profile(s).")
+            number = start // CHUNK + 1
+            Actor.log.info(f"Chunk {number}: {len(chunk)} profile(s).")
+            await progress.status(
+                f"Reading {len(chunk)} company profile page(s) (batch {number} of {batches}), up to "
+                f"{CONCURRENCY} at a time; a slow page can take up to {TIMEOUT_SECONDS} s per try.",
+                force=True)
+            counter = {"read": 0}
+
+            async def one_read(counter=counter, size=len(chunk), number=number) -> None:
+                counter["read"] += 1
+                await progress.status(
+                    f"Profile page {counter['read']} of {size} in batch {number} of {batches} read.")
+
             try:
-                results = await self.upstream(self.fetch_many(
-                    [markdown_url(u) for _, u in chunk], expect="Pricing, Services"))
+                async with progress.heartbeat(
+                        lambda: f"reading profile batch {number} of {batches}, "
+                                f"{counter['read']} of {len(chunk)} page(s) read"):
+                    results = await self.upstream(self.fetch_many(
+                        [markdown_url(u) for _, u in chunk], expect="Pricing, Services",
+                        on_each=one_read))
             except Stopped:
                 break
             Actor.log.info(f"profile chunk returned {len(results)} result(s)")
@@ -792,6 +936,8 @@ class _Batch:
             for (unit, profile_url), res in zip(chunk, results):
                 if self.over:
                     break
+                label = "Profile %d of %d (%s)" % (
+                    number_of[unit], count, profile_url.rsplit("/", 1)[-1])
                 Actor.log.info(
                     f"profile {profile_url.rsplit('/', 1)[-1]}: "
                     f"exc={isinstance(res, BaseException)} "
@@ -802,18 +948,23 @@ class _Batch:
                     break
                 if isinstance(res, BaseException) or res is None or not res.ok:
                     Actor.log.info(f"profile fetch failed: {profile_url}")
-                    await _push_error(
-                        profile_url,
-                        (res.error if res and not isinstance(res, BaseException) else None)
-                        or "the profile could not be read")
+                    why = ((res.error if res and not isinstance(res, BaseException) else None)
+                           or "the profile could not be read")
+                    await _push_error(profile_url, why)
+                    self.failed["profile"] += 1
+                    await progress.status(f"{label} could not be read: {why}.")
                     await state.unit_done(unit, log=False)
                     continue
+                profile_start = self.total
                 try:
-                    finished = await self.one_profile(profile_url, res.text)
+                    finished = await self.one_profile(profile_url, res.text, label=label)
                 except Stopped:
                     break
                 if finished:
                     await state.unit_done(unit, log=False)
+                    await progress.status(
+                        f"{label} done: {self.total - profile_start} row(s) saved, "
+                        f"{self.total} in total.")
 
     def _reviews_follow(self, row: dict, reviews: list) -> bool:
         """Whether reviews of this profile would still be delivered after its
@@ -823,15 +974,17 @@ class _Batch:
             return False
         return bool(reviews[:self.plan["max_reviews"]]) or (row.get("review_count") or 0) > 0
 
-    async def one_profile(self, profile_url: str, text: str) -> bool:
+    async def one_profile(self, profile_url: str, text: str, label: str = "Profile") -> bool:
         """Deliver one company: its profile row, then its reviews page by page.
         True when the profile is finished, False when the run had to stop or
         reached maxItems first."""
         plan, state, fetcher = self.plan, self.state, self.fetcher
         max_items, max_reviews = plan["max_items"], plan["max_reviews"]
 
-        row, reviews = await self.upstream(
-            build_profile_row(fetcher, profile_url, text, plan["formats"], clock=state.clock))
+        progress = self.progress
+        async with progress.heartbeat(f"{label}: reading the page"):
+            row, reviews = await self.upstream(
+                build_profile_row(fetcher, profile_url, text, plan["formats"], clock=state.clock))
         if row is None:
             self.reason = self.reason or TIME
             return False
@@ -845,8 +998,17 @@ class _Batch:
             self.before[profile_url] -= 1
         else:
             stored_before = self.total
-            if await self.deliver({**row, "fetched_at": _now()}, PROFILE_EVENT,
-                                  unit=profile_url, noun="profile", enrichable=True):
+            stop = await self.deliver({**row, "fetched_at": _now()}, PROFILE_EVENT,
+                                      unit=profile_url, noun="profile", enrichable=True)
+            if self.total > stored_before and not row.get("name"):
+                # A known fault of some profile pages: the page came back in a
+                # layout the parser cannot read. The row is kept and billed as
+                # before; the customer is told plainly.
+                self.unreadable += 1
+                await progress.status(
+                    f"{label}: the page came back in a layout this Actor could not fully read "
+                    "(no company name found); its row was saved as received.")
+            if stop:
                 # The run stops here. A profile whose row was stored and that
                 # has no reviews to follow is finished (and counted so in the
                 # status message); one with reviews still to come is not, so
@@ -883,15 +1045,20 @@ class _Batch:
         page = 2
         while (collected < max_reviews and collected < declared
                and page <= MAX_PAGES_PER_DIRECTORY):
+            await self.watch_limits(REVIEW_EVENT)
             if self.halt(FETCH_NEED_SECONDS, event=REVIEW_EVENT):
                 return False
-            r = await self.upstream(fetcher.fetch(
-                review_page_url(profile_url, page), start_tier="unblocker", clock=state.clock))
+            async with progress.heartbeat(f"{label}: reading review page {page}"):
+                r = await self.upstream(fetcher.fetch(
+                    review_page_url(profile_url, page), start_tier="unblocker", clock=state.clock))
             if r.cut:
                 self.reason = self.reason or TIME
                 return False
             if not r.ok:
                 await _push_error(profile_url, r.error or "a review page could not be read")
+                self.failed["review page"] += 1
+                await progress.status(f"{label}: review page {page} could not be read; "
+                                      "going on with the next company.")
                 break
             fresh = [
                 rv for rv in parse_reviews_markdown(r.text)
@@ -905,8 +1072,36 @@ class _Batch:
             collected += len(batch)
             if not await deliver_reviews(batch):
                 return False
+            await progress.status(
+                f"{label}: review page {page} read, {collected} review(s) so far, "
+                f"{self.total} row(s) in total.")
             page += 1
         return True
+
+
+def _start_text(plan: dict, actor_input: dict) -> str:
+    """What the run will do, in the customer's terms."""
+    if plan["mode"] == "directory":
+        text = (f"Starting: {len(plan['directory_urls'])} directory URL(s), up to "
+                f"{plan['max_pages']} page(s) each, at most {plan['max_items']} row(s)")
+    else:
+        what = (f"{len(plan['profile_urls'])} company profile(s)" if plan["mode"] == "profiles"
+                else f"{len(plan['queries'])} search(es), then the company profiles they find")
+        reviews = (f", with up to {plan['max_reviews']} review(s) each" if plan["include_reviews"]
+                   else ", without reviews")
+        text = f"Starting: {what}{reviews}, at most {plan['max_items']} row(s)"
+    if enrich_requested(actor_input):
+        text += ", plus the business-email lookup"
+    return text + "."
+
+
+def _restart_text(state, mode: str) -> str:
+    """Said first on a restarted run (resurrect, migration, reboot)."""
+    done = len(state.done)
+    unit = "directory page" if mode == "directory" else "profile"
+    finished = f" and {done} {unit}(s) finished" if done else ""
+    return (f"Resumed after a restart: {state.rows} row(s) already saved{finished}; continuing "
+            "with the rest. Nothing saved before the restart is stored or charged again.")
 
 
 async def _run() -> None:
@@ -920,38 +1115,51 @@ async def _run() -> None:
         await _fail(str(err), err.error_type)
         return
     mode = plan["mode"]
+    progress = Progress(Actor)
+    await progress.status(_start_text(plan, actor_input), force=True)
 
     # Free-tier cap. Paying users are unaffected and make no database call; a
     # free user already over their monthly allowance is turned away here, after
     # the cheap local validation but before any network fetch. close() in main().
     global _guard
-    _guard = await FreeTierGuard.start()
+    async with progress.heartbeat("checking the plan's allowance"):
+        _guard = await FreeTierGuard.start()
     if _guard.blocked:
         return
 
     # Where does this run stand? A first start finds nothing. A restarted run
     # (migration, reboot, resurrect) finds the rows its dataset already holds
     # and, usually, a checkpoint of the pages or profiles it had finished.
-    state = await RunState.start(
-        _fingerprint(plan, actor_input),
-        unit_of=_row_unit,
-        key_of=_row_key,
-        is_result=_is_result_row,
-        fields=["result_type", "profile_url"],
-        events=[LISTING_EVENT, PROFILE_EVENT, REVIEW_EVENT],
-        unit_label="directory page" if mode == "directory" else "profile",
-        row_label="row",
-        margin=EXIT_MARGIN_SECONDS,
-        actor=Actor,
-    )
+    async with progress.heartbeat("checking what this run has already saved"):
+        state = await RunState.start(
+            _fingerprint(plan, actor_input),
+            unit_of=_row_unit,
+            key_of=_row_key,
+            is_result=_is_result_row,
+            fields=["result_type", "profile_url"],
+            events=[LISTING_EVENT, PROFILE_EVENT, REVIEW_EVENT],
+            unit_label="directory page" if mode == "directory" else "profile",
+            row_label="row",
+            margin=EXIT_MARGIN_SECONDS,
+            actor=Actor,
+        )
     if state.resume.finished:
         Actor.log.info(FINISHED_MESSAGE)
         await Actor.set_status_message(FINISHED_MESSAGE, is_terminal=True)
         await state.close()
         return
 
-    fetcher = await build_fetcher(Actor, setup_timeout=state.clock.capped(PROXY_SETUP_SECONDS))
-    batch = _Batch(state, _guard, fetcher, plan, actor_input)
+    if state.resume.restarted:
+        await progress.status(_restart_text(state, mode), force=True)
+
+    async with progress.heartbeat("preparing the connection"):
+        fetcher = await build_fetcher(Actor, setup_timeout=state.clock.capped(PROXY_SETUP_SECONDS))
+    try:
+        # A slow page that is requested again is announced (see Progress).
+        fetcher.on_retry = progress.retry_note
+    except Exception:  # noqa: BLE001
+        pass
+    batch = _Batch(state, _guard, fetcher, plan, actor_input, progress)
 
     if mode == "directory":
         await batch.run_directory()
@@ -971,6 +1179,7 @@ async def _run() -> None:
     # save the place, so a later resurrect does not start over.
     if batch.allowance_spent or _guard.exhausted:
         Actor.log.info(f"Run complete: {batch.total} row(s) collected.")
+        progress.log(batch.summary())
         await state.save()
         return
     if batch.reason is not None:
@@ -979,6 +1188,7 @@ async def _run() -> None:
         # message. A resurrect continues after the last delivered row.
         if batch.reason == BUDGET:
             Actor.log.info(f"Run complete: {batch.total} row(s) collected.")
+        progress.log(batch.summary())
         if await state.close(batch.reason):
             return      # moving to another server; the run restarts there
         if batch.reason == ERROR:
@@ -992,8 +1202,11 @@ async def _run() -> None:
     # line is the thing to read when judging output. (2026-09-08: the lagging
     # itemCount once looked like a profiles/search reliability bug that was not real.)
     Actor.log.info(f"Run complete: {batch.total} row(s) collected.")
+    progress.log(batch.summary())
     # Mark the run finished, so resurrecting it does nothing.
     await state.close(final_write=True)
+    # Word for word as before (scripts may match it); the summary above, in
+    # the log, says what could not be read.
     await Actor.set_status_message(f"Done. {batch.total} row(s) collected.", is_terminal=True)
 
 

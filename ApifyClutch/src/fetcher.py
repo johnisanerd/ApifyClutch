@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import time
 from dataclasses import dataclass, field
 
 TIMEOUT_SECONDS = 40
@@ -160,6 +161,17 @@ class ClutchFetcher:
     # Optional hook (tier, exception_type_name) for operational logging. Never
     # receives the exception message, which would embed the proxy credentials.
     on_error: object | None = None
+    # Optional hook (seconds_the_failed_try_took, next_try, tries) called when a
+    # try failed and another one follows, so a slow page that is requested
+    # again can be announced. Never receives the URL or any error text.
+    on_retry: object | None = None
+
+    def _retrying(self, started: float, next_try: int, tries: int) -> None:
+        if self.on_retry is not None:
+            try:
+                self.on_retry(time.monotonic() - started, next_try, tries)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _on_error(self, tier: str, exc_name: str) -> None:
         if self.on_error is not None:
@@ -219,7 +231,11 @@ class ClutchFetcher:
             return FetchResult(url, 0, "", False, tier, ERR_OUT_OF_TIME, cut=True)
 
         last: FetchResult | None = None
-        for tier, proxy in self._tiers(start_tier):
+        tiers = self._tiers(start_tier)
+        tries = self.max_attempts * len(tiers)
+        tried = 0
+        for tier_index, (tier, proxy) in enumerate(tiers):
+            more_tiers = tier_index + 1 < len(tiers)
             proxies = {"http": proxy, "https": proxy} if proxy else None
             # Unblocker does its own browser emulation and terminates the TLS
             # connection itself (a MITM that presents its own certificate), so:
@@ -236,6 +252,8 @@ class ClutchFetcher:
                 # Micro-jitter so bursts never land in lockstep.
                 await asyncio.sleep(random.uniform(0.02, 0.08))
                 timeout = self.timeout if clock is None else clock.capped(self.timeout)
+                tried += 1
+                started = time.monotonic()
                 try:
                     async with AsyncSession() as session:
                         resp = await asyncio.wait_for(session.get(
@@ -264,11 +282,15 @@ class ClutchFetcher:
                             # content. Escalate to the next tier rather than
                             # accept a stripped page.
                             last = FetchResult(url, resp.status_code, "", False, tier, ERR_BLOCKED)
+                            if more_tiers:
+                                self._retrying(started, tried + 1, tries)
                             break
                         else:
                             return FetchResult(url, resp.status_code, body, True, tier)
                     else:
                         last = FetchResult(url, resp.status_code, "", False, tier, ERR_BLOCKED)
+                        if more_tiers:
+                            self._retrying(started, tried + 1, tries)
                         break
                 except Exception as exc:
                     # Log the exception TYPE only (never the message: it embeds
@@ -278,6 +300,8 @@ class ClutchFetcher:
                 if out_of_time():
                     # No back-off and no further attempt: the time is up.
                     return cut_result(tier)
+                if attempt < self.max_attempts or more_tiers:
+                    self._retrying(started, tried + 1, tries)
                 await asyncio.sleep(0.4 * attempt)
             if out_of_time():
                 return cut_result(tier)
