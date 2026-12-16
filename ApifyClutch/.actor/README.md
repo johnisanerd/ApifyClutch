@@ -129,7 +129,7 @@ Add it to Claude Code:
 claude mcp add clutch --transport http "https://mcp.apify.com/?tools=actors,docs,johnvc/clutch-agency-api"
 ```
 
-New to Claude? [Start a free trial](https://claude.ai/referral/uIlpa7nPLg).
+New to Claude Code? Start at [claude.com/claude-code](https://claude.com/claude-code).
 
 ## 💸 Pay per run with crypto (x402)
 
