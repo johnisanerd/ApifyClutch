@@ -191,8 +191,11 @@ check("restart: the restart is said, with what was already saved",
                "Nothing saved before the restart is stored or charged again."], (saved, mine))
 check("restart: it comes before any new work",
       log.index(mine[0]) < min(i for i, t in enumerate(log) if t.startswith("Chunk ")), log)
-check("restart: it is the first status after the start message",
-      statuses(second)[:2] == [log[0], mine[0]], statuses(second)[:2])
+check("restart: it is the first status, and no fresh 'Starting' is said",
+      statuses(second)[0] == mine[0] and not any(t.startswith("Starting") for t in log + statuses(second)),
+      statuses(second)[:2])
+check("restart: the first progress lines are about the restart",
+      log[0].startswith("Continuing after a restart:") and log[1] == mine[0], log[:2])
 announced = sum(int(m.group(1)) for t in log if (m := re.search(r" done: (\d+) row\(s\) saved", t)))
 check("restart: nothing saved before the restart is announced as new",
       announced == len(second.pushed) == 24 - saved, (announced, len(second.pushed), saved))

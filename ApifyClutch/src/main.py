@@ -1116,7 +1116,6 @@ async def _run() -> None:
         return
     mode = plan["mode"]
     progress = Progress(Actor)
-    await progress.status(_start_text(plan, actor_input), force=True)
 
     # Free-tier cap. Paying users are unaffected and make no database call; a
     # free user already over their monthly allowance is turned away here, after
@@ -1149,8 +1148,12 @@ async def _run() -> None:
         await state.close()
         return
 
+    # The first progress message: what the run will do, or, on a restarted
+    # run, where it continues (never a fresh "Starting" after a restart).
     if state.resume.restarted:
         await progress.status(_restart_text(state, mode), force=True)
+    else:
+        await progress.status(_start_text(plan, actor_input), force=True)
 
     async with progress.heartbeat("preparing the connection"):
         fetcher = await build_fetcher(Actor, setup_timeout=state.clock.capped(PROXY_SETUP_SECONDS))
