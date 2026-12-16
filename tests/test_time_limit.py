@@ -88,37 +88,87 @@ check("time limit, resurrect: ends Done with the running total",
 check("time limit, resurrect: says it continued",
       any(t.startswith("Continuing after a restart:") for t in again.log.texts()))
 
-# --------------------------------------------------------------------------- 2. a timeout with no working time
+# --------------------------------------------------------------------------- 2. short timeouts work like main
+# A container that starts with under SHORT_RUN_SECONDS left is a short run: it
+# works until 2 s before the timeout and starts what `main` would start (the
+# QA lead's rule of 2026-12-16; before it, these runs fetched nothing while
+# `main` returned rows). It may end TIMED-OUT on the platform, as `main` does.
 clock = FakeClock()
 site, slugs = profiles_site(clock)
 actor = FakeActor({"mode": "profiles", "profileUrls": slugs}, timeout_in=45, clock=clock, step=1.0)
+started = clock.now
 run_main(actor, site)
-check("short timeout: nothing fetched", site.calls == [], site.calls)
-check("short timeout: nothing stored, nothing charged", actor.rows == [] and actor.charges == [])
-check("short timeout: says so",
-      actor.terminal() == [f"{TIME_TEXT} 0 of 6 profile(s) and 0 row(s). {STANDARD_TAIL}"], actor.terminal())
+check("short timeout: the run is started with the 2 s margin",
+      _TimedRunState.last_kwargs.get("margin") == M.SHORT_MARGIN_SECONDS == 2.0)
+check("short timeout: rows are delivered (main returns rows here)", len(actor.results()) == 16, len(actor.results()))
+check("short timeout: store, then charge, row by row",
+      [c[0] for c in actor.calls] == ["push", "charge"] * 16)
+check("short timeout: every stored row was charged",
+      actor.billed.get(PROFILE) == 2 and actor.billed.get(REVIEW) == 14, dict(actor.billed))
+check("short timeout: nothing ran past the timeout (a row may start in the last 2 s, as on main)",
+      clock.now - started <= 45.0, clock.now - started)
+check("short timeout: no fetch was started with under 2 s left",
+      all(left is None or left >= F.ATTEMPT_MIN_SECONDS for left in site.left_at_call))
+check("short timeout: the start says the limit is short and promises no clean stop",
+      any(t.startswith("Starting: 6 company profile(s)") and "The time limit is short (about " in t
+          and "may end as timed out" in t for t in actor.log.texts()), actor.log.texts()[:3])
+check("short timeout: no 'close to the time limit' promise of a clean stop",
+      not any(t.startswith("Close to the time limit") for t in actor.log.texts()))
+again = actor.restart(timeout_in=600)
+site2, _ = profiles_site(clock)
+run_main(again, site2)
+keys = [identity(r) for r in again.results()]
+check("short timeout, resurrect with a long timeout: 66 rows, none twice",
+      len(keys) == 66 and len(set(keys)) == 66, len(keys))
+check("short timeout, resurrect: charged once per row",
+      again.billed.get(PROFILE) == 6 and again.billed.get(REVIEW) == 60, dict(again.billed))
+check("short timeout, resurrect: uses the normal 36 s margin again",
+      _TimedRunState.last_kwargs.get("margin") == M.EXIT_MARGIN_SECONDS)
 
-# The first unit gets no exception: 50 s leaves 14 s, one second short of a fetch.
+# Killed at the timeout (TIMED-OUT, no clean-up): the resurrect still stores
+# and charges nothing twice.
+clock = FakeClock()
+site, slugs = profiles_site(clock, n=3)
+actor = FakeActor({"mode": "profiles", "profileUrls": slugs}, timeout_in=30, clock=clock, step=1.0,
+                  kill_at=("charge", 9))
+run_main(actor, site)
+check("short timeout, killed: rows stored before the kill are kept", len(actor.results()) == 9, len(actor.results()))
+again = actor.restart(timeout_in=600, kill_at=None)
+site2, _ = profiles_site(clock, n=3)
+run_main(again, site2)
+keys = [identity(r) for r in again.results()]
+check("short timeout, killed, resurrect: 33 rows, none twice", len(keys) == 33 and len(set(keys)) == 33, len(keys))
+check("short timeout, killed, resurrect: nothing charged twice (the row stored at the kill stays "
+      "unbilled, as on main)",
+      again.billed.get(PROFILE) == 3 and again.billed.get(REVIEW) == 29, dict(again.billed))
+
+# At the bound and above it, the normal rule holds.
 clock = FakeClock()
 site, slugs = profiles_site(clock)
-actor = FakeActor({"mode": "profiles", "profileUrls": slugs}, timeout_in=50, clock=clock, step=1.0)
+actor = FakeActor({"mode": "profiles", "profileUrls": slugs}, timeout_in=M.SHORT_RUN_SECONDS + 4, clock=clock,
+                  step=1.0)
 run_main(actor, site)
-check("short timeout: the first unit may not use the exit margin", site.calls == [] and actor.rows == [])
+check("bound: a run with more than SHORT_RUN_SECONDS left keeps the 36 s margin",
+      _TimedRunState.last_kwargs.get("margin") == M.EXIT_MARGIN_SECONDS
+      and not any("time limit is short" in t for t in actor.log.texts()))
 
 # --------------------------------------------------------------------------- 3. review pages stop at the clock
 clock = FakeClock()
 site = Site(clock, 2.0)
 site.add_profile("deep", declared=40, first=10, per_page=10)
-# 70 s timeout: 34 s of work. Profile 2 s, 11 rows 22 s (t=24), then a review
-# page needs 15 s: only 10 are left.
-actor = FakeActor({"mode": "profiles", "profileUrls": ["deep"]}, timeout_in=70, clock=clock, step=1.0)
+# 100 s timeout: 64 s of work. Profile 2 s, 11 rows 22 s (t=24); page 2 (t=26),
+# 10 rows (t=46); page 3 starts with 18 s left (t=48); its rows stop with
+# under 3 s left; page 4 would need 15 s.
+actor = FakeActor({"mode": "profiles", "profileUrls": ["deep"]}, timeout_in=100, clock=clock, step=1.0)
 run_main(actor, site)
 check("review pages: no further page is asked for with under 15 s left",
-      site.calls == [f"{BASE}/profile/deep.md"], site.calls)
-check("review pages: the first page's rows are delivered and charged",
-      len(actor.rows) == 11 and actor.billed.get(REVIEW) == 10, (len(actor.rows), dict(actor.billed)))
+      site.calls == [f"{BASE}/profile/deep.md", f"{BASE}/profile/deep.md?page=2", f"{BASE}/profile/deep.md?page=3"]
+      and all(left >= 15.0 for url, left in zip(site.calls, site.left_at_call) if "?page=" in url),
+      (site.calls, site.left_at_call))
+check("review pages: the rows read are delivered and charged",
+      len(actor.rows) == 28 and actor.billed.get(REVIEW) == 27, (len(actor.rows), dict(actor.billed)))
 check("review pages: stopped at the time limit, profile not finished",
-      actor.terminal() == [f"{TIME_TEXT} 0 of 1 profile(s) and 11 row(s). {STANDARD_TAIL}"], actor.terminal())
+      actor.terminal() == [f"{TIME_TEXT} 0 of 1 profile(s) and 28 row(s). {STANDARD_TAIL}"], actor.terminal())
 check("review pages: no fetch was started with under 2 s left",
       all(left is None or left >= F.ATTEMPT_MIN_SECONDS for left in site.left_at_call))
 again = actor.restart()

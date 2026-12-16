@@ -51,7 +51,7 @@ from decimal import Decimal
 from apify import Actor
 from apify_free_tier import FreeTierGuard
 from apify_run_state import (
-    ABORTED, BUDGET, ERROR, ROW_FEE_EVENT, TIME, RunState, Stopped, wait_or_stop,
+    ABORTED, BUDGET, ERROR, ROW_FEE_EVENT, TIME, RunClock, RunState, Stopped, wait_or_stop,
 )
 from dotenv import load_dotenv
 
@@ -129,6 +129,23 @@ ROW_NEED_SECONDS = 3.0
 # waits for a verification; it is only started with this much time left, and
 # the lookup is cut ROW_NEED_SECONDS before the clock runs out.
 ENRICH_NEED_SECONDS = 30.0
+
+# --- Short timeouts ----------------------------------------------------------
+# A run whose container starts with less than this much time left cannot do one
+# batch of work under the rule above: 36 s margin + 15 s before a batch + about
+# 32 s for a batch of ten profile pages (five at a time, measured on a paying
+# run 2026-12-14) is 83 s, plus the rows. `main` simply works until the
+# platform stops it, and returns rows where that rule would return none. Such
+# a run is a "short run" for its whole life: it works until SHORT_MARGIN_SECONDS
+# before the timeout and starts anything `main` would start, and it can end
+# TIMED-OUT, as on `main`. Rows are still stored before they are charged, and a
+# resurrect after such an end stores and charges nothing twice.
+SHORT_RUN_SECONDS = 86.0
+SHORT_MARGIN_SECONDS = 2.0
+# What a short run still asks for before a batch of fetches, a row, a lookup.
+SHORT_FETCH_NEED_SECONDS = 1.0
+SHORT_ROW_NEED_SECONDS = 0.3
+SHORT_ENRICH_NEED_SECONDS = 1.0
 
 # Progress messages near a limit: said once, this long before the run's clock
 # runs out, and when this few more rows fit under the spending limit.
@@ -409,8 +426,15 @@ class _Batch:
     """One batch run: its state, its row counter and why it has to stop."""
 
     def __init__(self, state: RunState, guard, fetcher, plan: dict, actor_input: dict,
-                 progress: Progress | None = None) -> None:
+                 progress: Progress | None = None, short: bool = False) -> None:
         self.state = state
+        # A short run (see SHORT_RUN_SECONDS) asks for much less time before
+        # each step, like `main`, which asked for none.
+        self.short = short
+        self.fetch_need = SHORT_FETCH_NEED_SECONDS if short else FETCH_NEED_SECONDS
+        self.row_need = SHORT_ROW_NEED_SECONDS if short else ROW_NEED_SECONDS
+        self.enrich_need = SHORT_ENRICH_NEED_SECONDS if short else ENRICH_NEED_SECONDS
+        self.margin = SHORT_MARGIN_SECONDS if short else EXIT_MARGIN_SECONDS
         self.progress = progress if progress is not None else NO_PROGRESS
         self.guard = guard
         self.fetcher = fetcher
@@ -460,12 +484,12 @@ class _Batch:
         """Say once, before it stops the run, that the time limit or the
         spending limit is close."""
         progress, state = self.progress, self.state
-        if not self.warned_time:
+        if not self.warned_time and not self.short:
             left = state.clock.left()
             if left is not None and left < NEAR_TIME_SECONDS:
                 self.warned_time = True
                 await progress.status(
-                    f"Close to the time limit: about {int(left + EXIT_MARGIN_SECONDS)} s left before "
+                    f"Close to the time limit: about {int(left + self.margin)} s left before "
                     "the run's timeout. Finishing the work in progress, then stopping with "
                     "everything saved.", force=True)
         if event and not self.warned_budget:
@@ -522,7 +546,7 @@ class _Batch:
         """
         with_addon = enrichable and self.enrich
         await self.watch_limits(event)
-        if self.halt(ENRICH_NEED_SECONDS if with_addon else ROW_NEED_SECONDS, event=event):
+        if self.halt(self.enrich_need if with_addon else self.row_need, event=event):
             return True
         addon: AddonCharges | None = None
         if with_addon:
@@ -535,7 +559,7 @@ class _Batch:
                 async with self.progress.heartbeat(f"looking up a business email for {company}"):
                     enriched = await self.upstream(maybe_enrich_business_rows(
                         [row], actor_input=self.actor_input, actor=Actor,
-                        time_left=None if left is None else left - ROW_NEED_SECONDS,
+                        time_left=None if left is None else left - self.row_need,
                         charges=addon,
                     ))
             except Stopped:
@@ -703,7 +727,7 @@ class _Batch:
         for start in range(0, len(pending), CHUNK):
             if not self.over:
                 await self.watch_limits(LISTING_EVENT)
-            if self.over or self.halt(FETCH_NEED_SECONDS, event=LISTING_EVENT):
+            if self.over or self.halt(self.fetch_need, event=LISTING_EVENT):
                 break
             chunk = pending[start:start + CHUNK]
             number = start // CHUNK + 1
@@ -802,7 +826,7 @@ class _Batch:
             return list(kept)
 
         await self.watch_limits(PROFILE_EVENT)
-        if self.halt(FETCH_NEED_SECONDS, event=PROFILE_EVENT):
+        if self.halt(self.fetch_need, event=PROFILE_EVENT):
             return None
         progress = self.progress
         await progress.status(f"Searching {len(queries)} query/queries.", force=True)
@@ -907,7 +931,7 @@ class _Batch:
             first_event = REVIEW_EVENT if self.before.get(chunk[0][1], 0) > 0 else PROFILE_EVENT
             if not self.over:
                 await self.watch_limits(first_event)
-            if self.over or self.halt(FETCH_NEED_SECONDS, event=first_event):
+            if self.over or self.halt(self.fetch_need, event=first_event):
                 break
             number = start // CHUNK + 1
             Actor.log.info(f"Chunk {number}: {len(chunk)} profile(s).")
@@ -1046,7 +1070,7 @@ class _Batch:
         while (collected < max_reviews and collected < declared
                and page <= MAX_PAGES_PER_DIRECTORY):
             await self.watch_limits(REVIEW_EVENT)
-            if self.halt(FETCH_NEED_SECONDS, event=REVIEW_EVENT):
+            if self.halt(self.fetch_need, event=REVIEW_EVENT):
                 return False
             async with progress.heartbeat(f"{label}: reading review page {page}"):
                 r = await self.upstream(fetcher.fetch(
@@ -1095,6 +1119,13 @@ def _start_text(plan: dict, actor_input: dict) -> str:
     return text + "."
 
 
+def _short_text(left: float) -> str:
+    """Said at the start of a short run: no clean stop is promised."""
+    return (f"The time limit is short (about {int(left)} s left), so the run works until the end of "
+            "it and may end as timed out. Every row saved by then is kept and charged; nothing "
+            "is charged without its row.")
+
+
 def _restart_text(state, mode: str) -> str:
     """Said first on a restarted run (resurrect, migration, reboot)."""
     done = len(state.done)
@@ -1116,6 +1147,9 @@ async def _run() -> None:
         return
     mode = plan["mode"]
     progress = Progress(Actor)
+    # How long this container has, before anything else takes time.
+    left_at_start = RunClock.for_actor(Actor, margin=0.0).left()
+    short = left_at_start is not None and left_at_start < SHORT_RUN_SECONDS
 
     # Free-tier cap. Paying users are unaffected and make no database call; a
     # free user already over their monthly allowance is turned away here, after
@@ -1139,7 +1173,7 @@ async def _run() -> None:
             events=[LISTING_EVENT, PROFILE_EVENT, REVIEW_EVENT],
             unit_label="directory page" if mode == "directory" else "profile",
             row_label="row",
-            margin=EXIT_MARGIN_SECONDS,
+            margin=SHORT_MARGIN_SECONDS if short else EXIT_MARGIN_SECONDS,
             actor=Actor,
         )
     if state.resume.finished:
@@ -1153,7 +1187,12 @@ async def _run() -> None:
     if state.resume.restarted:
         await progress.status(_restart_text(state, mode), force=True)
     else:
-        await progress.status(_start_text(plan, actor_input), force=True)
+        start = _start_text(plan, actor_input)
+        # One status call, not two: on a short run every platform call is time
+        # that `main` spent on rows.
+        await progress.status(start + (" " + _short_text(left_at_start) if short else ""), force=True)
+    if short and state.resume.restarted:
+        await progress.status(_short_text(left_at_start), force=True)
 
     async with progress.heartbeat("preparing the connection"):
         fetcher = await build_fetcher(Actor, setup_timeout=state.clock.capped(PROXY_SETUP_SECONDS))
@@ -1162,7 +1201,7 @@ async def _run() -> None:
         fetcher.on_retry = progress.retry_note
     except Exception:  # noqa: BLE001
         pass
-    batch = _Batch(state, _guard, fetcher, plan, actor_input, progress)
+    batch = _Batch(state, _guard, fetcher, plan, actor_input, progress, short=short)
 
     if mode == "directory":
         await batch.run_directory()
