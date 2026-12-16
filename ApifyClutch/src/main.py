@@ -44,6 +44,7 @@ patch_unknown_run_origins()
 import asyncio
 import datetime
 import os
+import time
 import traceback
 from collections import Counter
 from decimal import Decimal
@@ -170,6 +171,10 @@ def _clean(row: dict) -> dict:
 
 # Set once in _run() after the free-tier guard starts; closed in main().
 _guard = None
+# The clock the progress messages are throttled by (tests use a fake one).
+_progress_clock = time.monotonic
+# True once the run's own terminal status was set before it raised.
+_terminal_said = False
 
 
 async def _fail(message: str, error_type: str) -> None:
@@ -665,7 +670,7 @@ class _Batch:
         progress = self.progress
 
         await progress.status(
-            f"Reading {len(targets)} directory page(s) from {len(directory_urls)} URL(s).", force=True)
+            f"Reading {len(targets)} directory page(s) from {len(directory_urls)} URL(s).")
         # Companies the dataset already lists (empty on a first start).
         seen_companies: set[str | None] = set(state.keys)
 
@@ -734,8 +739,7 @@ class _Batch:
             Actor.log.info(f"Chunk {number}: {len(chunk)} directory page(s).")
             await progress.status(
                 f"Reading {len(chunk)} directory page(s) (batch {number} of {batches}), up to "
-                f"{CONCURRENCY} at a time; a slow page can take up to {TIMEOUT_SECONDS} s per try.",
-                force=True)
+                f"{CONCURRENCY} at a time; a slow page can take up to {TIMEOUT_SECONDS} s per try.")
             counter = {"read": 0}
             try:
                 async with progress.heartbeat(
@@ -803,6 +807,11 @@ class _Batch:
                                           unit="listings", noun="listing", enrichable=True):
                         break
                     seen_companies.add(key)
+                    # A page of 50 to 90 listings takes 15 to 45 s to store:
+                    # one line every 10 s, never one per row.
+                    await progress.every(
+                        lambda: f"Directory page {tgt['n']} of {pages}: {self.total - page_start} "
+                                f"listing(s) saved so far, {self.total} row(s) in total.")
                 else:
                     await state.unit_done(tgt["unit"], log=False)
                     await progress.status(
@@ -829,7 +838,7 @@ class _Batch:
         if self.halt(self.fetch_need, event=PROFILE_EVENT):
             return None
         progress = self.progress
-        await progress.status(f"Searching {len(queries)} query/queries.", force=True)
+        await progress.status(f"Searching {len(queries)} query/queries.")
         counter = {"read": 0}
 
         async def one_read() -> None:
@@ -859,7 +868,7 @@ class _Batch:
         if not profile_urls:
             await _fail("No company profiles matched those search queries.", "NoResults")
             return None
-        await progress.status(f"Search found {len(profile_urls)} profile(s).", force=True)
+        await progress.status(f"Search found {len(profile_urls)} profile(s).")
         state.cursor = {"found": profile_urls}
         await state.tick()
         return profile_urls
@@ -903,7 +912,7 @@ class _Batch:
         state.total_units = len(profile_urls)
 
         progress = self.progress
-        await progress.status(f"Collecting {len(targets)} company profile(s).", force=True)
+        await progress.status(f"Collecting {len(targets)} company profile(s).")
 
         # Each profile is one unit of the run, named by its slug (a URL given
         # twice gets "#1", "#2" on its repeats, and is delivered twice, as before).
@@ -937,8 +946,7 @@ class _Batch:
             Actor.log.info(f"Chunk {number}: {len(chunk)} profile(s).")
             await progress.status(
                 f"Reading {len(chunk)} company profile page(s) (batch {number} of {batches}), up to "
-                f"{CONCURRENCY} at a time; a slow page can take up to {TIMEOUT_SECONDS} s per try.",
-                force=True)
+                f"{CONCURRENCY} at a time; a slow page can take up to {TIMEOUT_SECONDS} s per try.")
             counter = {"read": 0}
 
             async def one_read(counter=counter, size=len(chunk), number=number) -> None:
@@ -1136,6 +1144,8 @@ def _restart_text(state, mode: str) -> str:
 
 
 async def _run() -> None:
+    global _terminal_said
+    _terminal_said = False
     actor_input = await Actor.get_input() or {}
 
     # 1. Validate and normalize input BEFORE touching anything else, so an
@@ -1146,7 +1156,7 @@ async def _run() -> None:
         await _fail(str(err), err.error_type)
         return
     mode = plan["mode"]
-    progress = Progress(Actor)
+    progress = Progress(Actor, clock=_progress_clock)
     # How long this container has, before anything else takes time.
     left_at_start = RunClock.for_actor(Actor, margin=0.0).left()
     short = left_at_start is not None and left_at_start < SHORT_RUN_SECONDS
@@ -1184,15 +1194,10 @@ async def _run() -> None:
 
     # The first progress message: what the run will do, or, on a restarted
     # run, where it continues (never a fresh "Starting" after a restart).
-    if state.resume.restarted:
-        await progress.status(_restart_text(state, mode), force=True)
-    else:
-        start = _start_text(plan, actor_input)
-        # One status call, not two: on a short run every platform call is time
-        # that `main` spent on rows.
-        await progress.status(start + (" " + _short_text(left_at_start) if short else ""), force=True)
-    if short and state.resume.restarted:
-        await progress.status(_short_text(left_at_start), force=True)
+    # One forced status call either way: on a short run every platform call
+    # is time that `main` spent on rows.
+    first = _restart_text(state, mode) if state.resume.restarted else _start_text(plan, actor_input)
+    await progress.status(first + (" " + _short_text(left_at_start) if short else ""), force=True)
 
     async with progress.heartbeat("preparing the connection"):
         fetcher = await build_fetcher(Actor, setup_timeout=state.clock.capped(PROXY_SETUP_SECONDS))
@@ -1234,6 +1239,7 @@ async def _run() -> None:
         if await state.close(batch.reason):
             return      # moving to another server; the run restarts there
         if batch.reason == ERROR:
+            _terminal_said = True       # close() already set the terminal status
             raise RuntimeError("results could not be stored")
         return
 
@@ -1274,6 +1280,15 @@ async def main() -> None:
             Actor.log.error(f"Run failed: {described}")
             try:
                 await _push_error("run", "the run failed unexpectedly", "RunError")
+            except Exception:  # noqa: BLE001
+                pass
+            # A terminal status, so a progress line such as "Starting: ..." is
+            # never what the run ends on (unless the run already set its own).
+            try:
+                if not _terminal_said:
+                    await Actor.set_status_message(
+                        "The run stopped on an unexpected error. Rows saved before it are kept; "
+                        "an error row in the dataset says so.", is_terminal=True)
             except Exception:  # noqa: BLE001
                 pass
         finally:

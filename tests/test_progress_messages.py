@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import logging
+import math
 import re
 import sys
 import time
@@ -278,8 +279,9 @@ class _Grab(logging.Handler):
 
 
 logging.getLogger("asyncio").addHandler(_Grab())
-saved_beat = P.HEARTBEAT_SECONDS
+saved_beat, saved_every = P.HEARTBEAT_SECONDS, P.STATUS_EVERY_SECONDS
 P.HEARTBEAT_SECONDS = 0.1
+P.STATUS_EVERY_SECONDS = 0.15     # the 15 s throttle, scaled like the heartbeat
 try:
     site = SlowSite(0.45)       # every page 0.45 s: a profile batch of 3 at a time is one long await
     urls = [site.add_profile(f"s-{i}") for i in range(6)]
@@ -343,7 +345,7 @@ try:
         return False
     check("heartbeat: a cancelled await cancels its heartbeat cleanly", asyncio.run(cancelled()))
 finally:
-    P.HEARTBEAT_SECONDS = saved_beat
+    P.HEARTBEAT_SECONDS, P.STATUS_EVERY_SECONDS = saved_beat, saved_every
 
 # --------------------------------------------------------------------------- 9. a slow try is announced
 lines: list[str] = []
@@ -428,13 +430,59 @@ progress = P.Progress(actor, clock=clock)
 async def burst():
     await progress.status("one")
     await progress.status("two")
-    clock.advance(2.5)
+    clock.advance(14.0)
     await progress.status("three")
-    await progress.status("four", force=True)
+    clock.advance(1.5)
+    await progress.status("four")
+    await progress.status("five", force=True)
 asyncio.run(burst())
-check("throttle: every text is logged", actor.log.texts() == ["one", "two", "three", "four"], actor.log.texts())
-check("throttle: the status is set at most every 2 s, always when forced",
-      statuses(actor) == ["one", "three", "four"], statuses(actor))
+check("throttle: the interval is 15 s", P.STATUS_EVERY_SECONDS == 15.0, P.STATUS_EVERY_SECONDS)
+check("throttle: every text is logged", actor.log.texts() == ["one", "two", "three", "four", "five"],
+      actor.log.texts())
+check("throttle: the status is set at most every 15 s, always when forced",
+      statuses(actor) == ["one", "four", "five"], statuses(actor))
+
+# 100 units over 120 s: at most ceil(120 / 15) throttled updates plus the forced ones.
+actor = FakeActor(None)
+clock = FakeClock()
+progress = P.Progress(actor, clock=clock)
+
+
+async def hundred():
+    await progress.status("Starting.", force=True)
+    for i in range(100):
+        clock.advance(1.2)
+        await progress.status(f"Unit {i + 1} of 100 done.")
+asyncio.run(hundred())
+check("throttle: 100 units in 120 s make at most 8 throttled status calls plus the forced start",
+      len(actor.statuses) <= math.ceil(120 / 15) + 1 and len(actor.log.texts()) == 101,
+      (len(actor.statuses), statuses(actor)))
+
+# The same through a whole batch run: 100 listings, 1.2 s each (fake time).
+clock = FakeClock()
+site = Site(clock, 1.0)
+url = site.add_directory("web-developers", "web", [100])
+actor = FakeActor({"mode": "directory", "directoryUrls": [url]}, clock=clock, timeout_in=900, step=0.6)
+saved_clock = M._progress_clock
+M._progress_clock = clock
+try:
+    started = clock.now
+    run_main(actor, site)
+finally:
+    M._progress_clock = saved_clock
+took = clock.now - started
+forced = [s for s in statuses(actor) if s.startswith("Starting") or s.startswith("Done.")]
+check("whole run: 100 listings, about 120 s of fake time",
+      len(actor.results()) == 100 and 115 <= took <= 130, (len(actor.results()), took))
+check("whole run: status calls at most ceil(time / 15) plus the start and the end",
+      len(actor.statuses) <= math.ceil(took / 15) + len(forced) and len(forced) == 2,
+      (len(actor.statuses), statuses(actor)))
+check("whole run: the status still moves during the work", len(actor.statuses) >= 5, statuses(actor))
+page_lines = [t for t in actor.log.texts() if t.startswith("Directory page ")]
+check("whole run: no line per listing; a 'saved so far' line every 10 s while a long page is stored",
+      2 < len(page_lines) <= 2 + math.ceil(took / 10)
+      and "Directory page 1 of 1: 10 listing(s) saved so far, 10 row(s) in total." in page_lines,
+      page_lines)
 
 
 class Failing(FakeActor):
@@ -455,6 +503,26 @@ check("failing status: the run still finishes the same",
 check("failing status: a generic debug line, never the error's text",
       any(t == "Could not update the status message (RuntimeError)." for t in actor.log.texts())
       and "s3cret" not in actor.everything())
+
+# --------------------------------------------------------------------------- 10b. an unexpected error ends with a terminal status
+clock = FakeClock()
+site = Site(clock, 1.0)
+urls = [site.add_profile("b-0")]
+actor = FakeActor({"mode": "profiles", "profileUrls": urls}, clock=clock, timeout_in=600)
+actor.push_fails = True         # rows cannot be stored: the run raises after its stop message
+run_main(actor, site)
+check("rows not stored: the run keeps its own stop status (not replaced by the generic one)",
+      bool(actor.statuses) and actor.statuses[-1][1] is True
+      and actor.statuses[-1][0].startswith("Stopped after ") and "could not be stored" in actor.statuses[-1][0],
+      actor.statuses)
+
+clock = FakeClock()
+actor = FakeActor(["not", "an", "object"], clock=clock, timeout_in=600)   # breaks the run after it starts
+run_main(actor, Site(clock, 1.0))
+check("unexpected error: the run ends on a terminal status, never on a progress line",
+      bool(actor.statuses) and actor.statuses[-1][1] is True
+      and actor.statuses[-1][0].startswith("The run stopped on an unexpected error.")
+      and "s3cret" not in actor.everything(), actor.statuses)
 
 # --------------------------------------------------------------------------- 11. STANDBY mode: nothing
 actor = FakeActor(None, origin="STANDBY")

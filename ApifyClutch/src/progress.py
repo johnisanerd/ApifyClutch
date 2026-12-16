@@ -1,13 +1,16 @@
 """Live progress for a batch run: what the customer sees while the run works.
 
 Every message goes to the run log (`Actor.log.info`) and, at most once every
-`STATUS_EVERY_SECONDS`, to the run's status message (what Console shows under
-the run status and what the API returns as `statusMessage`). A start, a wait
-and an end are always sent (`force=True`).
+`STATUS_EVERY_SECONDS` (15 s), to the run's status message (what Console shows
+under the run status and what the API returns as `statusMessage`). Each status
+update is a platform call of about 0.3 s at 128 MB, so per-unit lines only
+reach the status through the throttle. Only the start (or restart), a limit
+warning and the run's end are sent at once (`force=True`); the final and
+early-exit statuses are set by the caller.
 
 `heartbeat()` covers one long await: every `HEARTBEAT_SECONDS` it logs
-"Still working: <label> (N s so far)." and refreshes the status message, so a
-customer watching the run never sees it stand still for long.
+"Still working: <label> (N s so far)." and refreshes the status message
+through the same throttle, so the log never stands still for long.
 
 Status updates never fail the run: an error from the platform is swallowed
 and noted in a debug line without its text. In server (STANDBY) mode the
@@ -23,7 +26,7 @@ import contextlib
 import time
 from typing import Any, Callable, Optional, Union
 
-STATUS_EVERY_SECONDS = 2.0      # least time between two status message updates
+STATUS_EVERY_SECONDS = 15.0     # least time between two status message updates (0.3 s each at 128 MB)
 HEARTBEAT_SECONDS = 10.0        # a "Still working" line this often during one long await
 SLOW_TRY_SECONDS = 5.0          # a try that took this long before failing is announced
 RETRY_NOTE_EVERY_SECONDS = 10.0 # at most one "trying again" line per this many seconds
@@ -46,6 +49,7 @@ class Progress:
         self._shown: Optional[str] = None        # the text it shows
         self._latest: Optional[str] = None       # the newest text, shown or not
         self._last_retry_note: Optional[float] = None
+        self._last_every: Optional[float] = None
 
     # -- the two primitives
     def log(self, text: str) -> None:
@@ -81,6 +85,22 @@ class Progress:
                 self._actor.log.debug(f"Could not update the status message ({kind}).")
             except Exception:  # noqa: BLE001
                 pass
+
+    async def every(self, text: Label, seconds: Optional[float] = None) -> None:
+        """For a long loop of small steps (rows): log `text` and offer it to
+        the throttled status only when `seconds` (the heartbeat interval) have
+        passed since the last such line. Cheap to call on every step."""
+        if not self.enabled:
+            return
+        now = self._clock()
+        interval = HEARTBEAT_SECONDS if seconds is None else float(seconds)
+        if self._last_every is None:
+            self._last_every = now
+            return
+        if now - self._last_every < interval:
+            return
+        self._last_every = now
+        await self.status(text() if callable(text) else text)
 
     # -- waits
     def retry_note(self, took: float, attempt: int, attempts: int) -> None:
@@ -120,7 +140,7 @@ class Progress:
                 await asyncio.sleep(interval)
                 line = text()
                 self.log(line)
-                await self._show(line, force=True)
+                await self._show(line)
 
         task = asyncio.ensure_future(beat())
         try:
