@@ -126,7 +126,7 @@ This Actor is MCP-compatible, so Claude and other AI agents can call it directly
 Add it to Claude Code:
 
 ```bash
-claude mcp add clutch --transport http "https://mcp.apify.com/?actors=johnvc/clutch-agency-api"
+claude mcp add clutch --transport http "https://mcp.apify.com/?tools=actors,docs,johnvc/clutch-agency-api"
 ```
 
 New to Claude? [Start a free trial](https://claude.ai/referral/uIlpa7nPLg).
